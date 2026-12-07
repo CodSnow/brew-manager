@@ -1,0 +1,893 @@
+import Cocoa
+import WebKit
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+
+    private var window: NSWindow!
+    private var webView: WKWebView!
+
+    private let scanner = Scanner()
+    private let runner = ActionRunner.shared
+
+    private var snapshot: ScanSnapshot?
+    private var clusters: [ClusterInfo] = []
+    private var pipEnvironmentsCache: [PipEnvironment] = []
+    private var desktopAppsCache: [DesktopAppInfo] = []
+
+    /// 调试用：--screenshot <path> 启动后自动截取界面并退出
+    var screenshotPath: String?
+    /// 调试用：截图前执行的 JavaScript
+    var screenshotScript: String?
+
+    // MARK: - 生命周期
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenu()
+        buildWindow()
+        loadUI()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    /// 有任务执行时退出需确认，避免 brew 变成孤儿进程在后台继续
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard ActionRunner.shared.isBusy else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "有任务正在执行"
+        alert.informativeText = "升级 / 卸载 / 清理仍在后台运行，现在退出会让 brew 脱离界面继续执行。确定要退出吗？"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "继续并退出")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
+
+    // MARK: - 窗口
+
+    private var appVersion: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        return short + " (build " + build + ")"
+    }
+
+    private func buildWindow() {
+        let rect = NSRect(x: 0, y: 0, width: 1240, height: 820)
+        window = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Brew Manager"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.minSize = NSSize(width: 1020, height: 640)
+        // 与 HTML 侧边栏背景保持一致，让透明标题栏与内容区无缝衔接
+        window.backgroundColor = NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 0.137, green: 0.137, blue: 0.145, alpha: 1)
+                : NSColor(srgbRed: 0.925, green: 0.925, blue: 0.937, alpha: 1)
+        }
+        window.center()
+        window.setFrameAutosaveName("BrewManagerMainWindow")
+
+        let config = WKWebViewConfiguration()
+        let controller = WKUserContentController()
+        controller.add(self, name: "brew")
+        controller.addUserScript(WKUserScript(
+            source: Self.bridgeScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        config.userContentController = controller
+
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.setValue(false, forKey: "drawsBackground")
+        if #available(macOS 13.3, *) {
+            webView.isInspectable = true
+        }
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.navigationDelegate = self
+
+        let container = NSView()
+        container.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: container.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        window.contentView = container
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func loadUI() {
+        guard let resourceURL = Bundle.main.resourceURL else {
+            showFatal("应用资源缺失")
+            return
+        }
+        let indexURL = resourceURL.appendingPathComponent("index.html")
+        guard FileManager.default.fileExists(atPath: indexURL.path) else {
+            showFatal("未找到界面文件 index.html")
+            return
+        }
+        webView.loadFileURL(indexURL, allowingReadAccessTo: resourceURL)
+    }
+
+    private func showFatal(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Brew Manager 无法启动"
+        alert.informativeText = message
+        alert.alertStyle = .critical
+        alert.runModal()
+        NSApp.terminate(nil)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let path = screenshotPath else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
+            if self.screenshotScript != nil {
+                webView.evaluateJavaScript("var __s=document.createElement('style');__s.textContent='*{transition:none!important;animation:none!important}';document.head.appendChild(__s);")
+            }
+            if let script = self.screenshotScript {
+                webView.evaluateJavaScript(script) { result, error in
+                    let message = "script result=\(String(describing: result)) error=\(String(describing: error))\n"
+                    FileHandle.standardError.write(message.data(using: .utf8)!)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                self.captureScreenshot(webView, path: path)
+            }
+        }
+    }
+
+    private func captureScreenshot(_ webView: WKWebView, path: String) {
+        let config = WKSnapshotConfiguration()
+            config.rect = webView.bounds
+            webView.takeSnapshot(with: config) { image, error in
+                if let image,
+                   let tiff = image.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: path))
+                    FileHandle.standardError.write("screenshot written: \(path)\n".data(using: .utf8)!)
+                } else {
+                    FileHandle.standardError.write("screenshot failed: \(error?.localizedDescription ?? "unknown")\n".data(using: .utf8)!)
+                }
+                NSApp.terminate(nil)
+            }
+    }
+
+    // MARK: - 菜单
+
+    private func buildMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 Brew Manager", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 Brew Manager", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 Brew Manager", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.zoom(_:)), keyEquivalent: "")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // MARK: - JS 桥
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let action = body["action"] as? String,
+              let id = body["id"] as? String else { return }
+        let args = body["args"] as? [String: Any] ?? [:]
+        handle(action: action, args: args, id: id)
+    }
+
+    private func handle(action: String, args: [String: Any], id: String) {
+        switch action {
+        case "scan":
+            performScan(id: id, args: args)
+        case "computeSizes":
+            performSizes(id: id, args: args)
+        case "previewUninstall":
+            previewUninstall(id: id, args: args)
+        case "uninstall":
+            performUninstall(id: id, args: args)
+        case "previewUpgrade":
+            previewUpgrade(id: id, args: args)
+        case "upgrade":
+            performUpgrade(id: id, args: args)
+        case "pipEnvironments":
+            performPipEnvironments(id: id)
+        case "pipPackages":
+            performPipPackages(id: id, args: args)
+        case "pipUninstall":
+            performPipUninstall(id: id, args: args)
+        case "pipUpgrade":
+            performPipUpgrade(id: id, args: args)
+        case "pipCheckOutdated":
+            performPipOutdated(id: id, args: args)
+        case "cancelAction":
+            performCancelAction(id: id)
+        case "appInfo":
+            resolve(id, ["version": appVersion])
+        case "npmOverview":
+            performNpmOverview(id: id)
+        case "npmGitnexusData":
+            performNpmGitnexusData(id: id)
+        case "npmDeleteNpx":
+            performNpmDeleteNpx(id: id, args: args)
+        case "npmCleanCacache":
+            performNpmCleanCacache(id: id)
+        case "npmDeleteGitnexus":
+            performNpmDeleteGitnexus(id: id, args: args)
+        case "desktopAppsScan":
+            performDesktopAppsScan(id: id, args: args)
+        case "desktopAppsSizes":
+            performDesktopAppsSizes(id: id, args: args)
+        case "desktopAppsCheckOutdated":
+            performDesktopAppsCheckOutdated(id: id)
+        case "desktopAppPreviewUninstall":
+            performDesktopAppPreviewUninstall(id: id, args: args)
+        case "desktopAppUninstall":
+            performDesktopAppUninstall(id: id, args: args)
+        case "desktopAppOpenUninstaller":
+            performDesktopAppOpenUninstaller(id: id, args: args)
+        case "desktopAppUpgrade":
+            performDesktopAppUpgrade(id: id, args: args)
+        case "previewCleanup":
+            previewCleanup(id: id)
+        case "cleanup":
+            performCleanup(id: id)
+        case "autoremove":
+            performAutoremove(id: id)
+        case "reveal":
+            revealPath(args["path"] as? String)
+            resolve(id, ["ok": true])
+        case "openURL":
+            openURL(args["url"] as? String)
+            resolve(id, ["ok": true])
+        case "copy":
+            copyText(args["text"] as? String ?? "")
+            resolve(id, ["ok": true])
+        default:
+            reject(id, "未知操作：\(action)")
+        }
+    }
+
+    // MARK: - 扫描
+
+    private func performScan(id: String, args: [String: Any] = [:]) {
+        let force = args["force"] as? Bool ?? false
+        let prevByName = force ? [:] : (snapshot?.byName ?? [:])
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                var snap = try self.scanner.scan()
+                if !prevByName.isEmpty {
+                    for i in snap.packages.indices {
+                        let name = snap.packages[i].name
+                        if let prev = prevByName[name], prev.version == snap.packages[i].version {
+                            if prev.size >= 0 {
+                                snap.packages[i].size = prev.size
+                                snap.packages[i].sizeMethod = prev.sizeMethod
+                            }
+                            if snap.packages[i].icon == nil, prev.icon != nil {
+                                snap.packages[i].icon = prev.icon
+                            }
+                        }
+                    }
+                }
+                let clusters = self.scanner.buildClusters(from: snap)
+                self.snapshot = snap
+                self.clusters = clusters
+                let overview = self.buildOverview(snap)
+                self.resolve(id, [
+                    "packages": Self.toJSONable(snap.packages),
+                    "clusters": Self.toJSONable(clusters),
+                    "overview": Self.toJSONable(overview)
+                ])
+            } catch {
+                self.reject(id, error.localizedDescription)
+            }
+        }
+    }
+
+    private func performSizes(id: String, args: [String: Any] = [:]) {
+        guard let snap = snapshot else {
+            reject(id, "请先完成扫描")
+            return
+        }
+        let force = args["force"] as? Bool ?? false
+        let targets = force ? snap.packages : snap.packages.filter { $0.size < 0 }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let results: [String: (Int64, String)]
+            if targets.isEmpty {
+                results = [:]
+            } else {
+                results = self.scanner.computeSizes(for: targets) { done, total in
+                    self.stream(id, ["done": done, "total": total])
+                }
+            }
+
+            var updated = snap
+            var plainSizes: [String: Int64] = [:]
+            var plainMethods: [String: String] = [:]
+            for i in updated.packages.indices {
+                let name = updated.packages[i].name
+                if let result = results[name] {
+                    updated.packages[i].size = result.0
+                    updated.packages[i].sizeMethod = result.1
+                }
+                if updated.packages[i].size >= 0 {
+                    plainSizes[name] = updated.packages[i].size
+                    plainMethods[name] = updated.packages[i].sizeMethod
+                }
+            }
+            self.snapshot = updated
+            let clusters = self.scanner.buildClusters(from: updated)
+            self.clusters = clusters
+            let overview = self.buildOverview(updated)
+
+            self.resolve(id, [
+                "sizes": plainSizes,
+                "methods": plainMethods,
+                "clusters": Self.toJSONable(clusters),
+                "overview": Self.toJSONable(overview)
+            ])
+        }
+    }
+
+    private func buildOverview(_ snap: ScanSnapshot) -> Overview {
+        let packages = snap.packages
+        let brewVersion = (try? BrewCore.shared.run(["--version"], timeout: 30))?
+            .stdout.split(separator: "\n").first.map(String.init) ?? ""
+
+        return Overview(
+            formulaCount: packages.filter { $0.kind == "formula" }.count,
+            caskCount: packages.filter { $0.kind == "cask" }.count,
+            totalSize: packages.reduce(Int64(0)) { $0 + max(0, $1.size) },
+            cellarSize: Scanner.directorySize(BrewCore.shared.cellar),
+            caskroomSize: Scanner.directorySize(BrewCore.shared.caskroom),
+            cacheSize: Scanner.directorySize(BrewCore.shared.cacheDir),
+            outdatedCount: packages.filter { $0.outdated }.count,
+            leafCount: packages.filter { $0.isLeaf }.count,
+            requestedCount: packages.filter { $0.requested }.count,
+            brewVersion: brewVersion,
+            prefix: BrewCore.shared.prefix,
+            scannedAt: Date().timeIntervalSince1970,
+            sizeReady: packages.allSatisfy { $0.size >= 0 }
+        )
+    }
+
+    // MARK: - 卸载
+
+    private func previewUninstall(id: String, args: [String: Any]) {
+        guard let snap = snapshot, let name = args["name"] as? String else {
+            reject(id, "请先完成扫描")
+            return
+        }
+        guard let preview = runner.previewUninstall(name: name, snapshot: snap) else {
+            reject(id, "未找到该软件包")
+            return
+        }
+        resolve(id, Self.toJSONable(preview))
+    }
+
+    private func performUninstall(id: String, args: [String: Any]) {
+        guard let snap = snapshot,
+              let name = args["name"] as? String,
+              let kind = args["kind"] as? String else {
+            reject(id, "参数缺失")
+            return
+        }
+
+        runner.uninstall(
+            name: name,
+            kind: kind,
+            snapshot: snap,
+            onLine: { [weak self] line in
+                self?.stream(id, ["line": line])
+            },
+            completion: { [weak self] code in
+                guard let self else { return }
+                self.done(id, code)
+                self.resolve(id, ["code": code])
+            }
+        )
+    }
+
+    // MARK: - 升级
+
+    private func previewUpgrade(id: String, args: [String: Any]) {
+        guard let snap = snapshot, let name = args["name"] as? String else {
+            reject(id, "请先完成扫描")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            guard let preview = self.runner.previewUpgrade(name: name, snapshot: snap) else {
+                self.reject(id, "未找到该软件包")
+                return
+            }
+            self.resolve(id, Self.toJSONable(preview))
+        }
+    }
+
+    private func performUpgrade(id: String, args: [String: Any]) {
+        guard let snap = snapshot,
+              let name = args["name"] as? String,
+              let kind = args["kind"] as? String else {
+            reject(id, "参数缺失")
+            return
+        }
+        runner.upgrade(
+            name: name,
+            kind: kind,
+            snapshot: snap,
+            onLine: { [weak self] line in
+                self?.stream(id, ["line": line])
+            },
+            completion: { [weak self] code in
+                guard let self else { return }
+                self.done(id, code)
+                self.resolve(id, ["code": code])
+            }
+        )
+    }
+
+    // MARK: - npm / 工具缓存
+
+    private func performNpmOverview(id: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.resolve(id, Self.toJSONable(NpmCore.shared.overview()))
+        }
+    }
+
+    private func performNpmGitnexusData(id: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.resolve(id, Self.toJSONable(NpmCore.shared.gitnexusData()))
+        }
+    }
+
+    private func performNpmDeleteNpx(id: String, args: [String: Any]) {
+        guard let hash = args["hash"] as? String else {
+            reject(id, "参数缺失")
+            return
+        }
+        NpmCore.shared.deleteNpxEntry(hash: hash, onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
+    private func performNpmCleanCacache(id: String) {
+        NpmCore.shared.cleanCacache(onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
+    private func performNpmDeleteGitnexus(id: String, args: [String: Any]) {
+        guard let entry = args["entry"] as? [String: Any],
+              let toolData = decodeToolDataEntry(entry) else {
+            reject(id, "参数缺失")
+            return
+        }
+        NpmCore.shared.deleteGitnexusData(entry: toolData, onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
+    private func decodeToolDataEntry(_ dict: [String: Any]) -> ToolDataEntry? {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
+        return try? JSONDecoder().decode(ToolDataEntry.self, from: data)
+    }
+
+    // MARK: - 取消
+
+    private func performCancelAction(id: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let had = BrewCore.shared.hasActiveStream
+            BrewCore.shared.cancelActiveStreams()
+            self.resolve(id, ["cancelled": had])
+        }
+    }
+
+    // MARK: - Python 包
+
+    private func performPipEnvironments(id: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let environments = PipCore.shared.discoverEnvironments()
+            self.pipEnvironmentsCache = environments
+            self.resolve(id, Self.toJSONable(environments))
+        }
+    }
+
+    private func pipEnv(byId envId: String) -> PipEnvironment? {
+        pipEnvironmentsCache.first { $0.id == envId }
+    }
+
+    private func performPipPackages(id: String, args: [String: Any]) {
+        guard let envId = args["id"] as? String, let env = pipEnv(byId: envId) else {
+            reject(id, "环境不存在，请刷新列表")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                let (version, packages) = try PipCore.shared.listPackages(environment: env)
+                self.resolve(id, [
+                    "pythonVersion": version,
+                    "packages": Self.toJSONable(packages)
+                ])
+            } catch {
+                self.reject(id, error.localizedDescription)
+            }
+        }
+    }
+
+    private func performPipUninstall(id: String, args: [String: Any]) {
+        guard let envId = args["id"] as? String,
+              let env = pipEnv(byId: envId),
+              let name = args["name"] as? String else {
+            reject(id, "参数缺失")
+            return
+        }
+        PipCore.shared.uninstall(environment: env, name: name, onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
+    private func performPipUpgrade(id: String, args: [String: Any]) {
+        guard let envId = args["id"] as? String,
+              let env = pipEnv(byId: envId),
+              let name = args["name"] as? String else {
+            reject(id, "参数缺失")
+            return
+        }
+        PipCore.shared.upgrade(environment: env, name: name, onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
+    private func performPipOutdated(id: String, args: [String: Any]) {
+        guard let envId = args["id"] as? String, let env = pipEnv(byId: envId) else {
+            reject(id, "环境不存在，请刷新列表")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let outdated = PipCore.shared.checkOutdated(environment: env)
+            self.resolve(id, Self.toJSONable(outdated))
+        }
+    }
+
+    // MARK: - 桌面应用
+
+    private func desktopApp(byId appId: String) -> DesktopAppInfo? {
+        desktopAppsCache.first { $0.id == appId }
+    }
+
+    private func performDesktopAppsScan(id: String, args: [String: Any] = [:]) {
+        let brewSnap = snapshot
+        let force = args["force"] as? Bool ?? false
+        let prevCache: [String: DesktopAppInfo] = force
+            ? [:]
+            : Dictionary(uniqueKeysWithValues: desktopAppsCache.map { ($0.id, $0) })
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let apps = DesktopAppCore.shared.scan(brewSnapshot: brewSnap, previousCache: prevCache)
+            self.desktopAppsCache = apps
+            self.resolve(id, [
+                "apps": Self.toJSONable(apps),
+                "hasMas": DesktopAppCore.shared.hasMasCLI() != nil
+            ])
+        }
+    }
+
+    private func performDesktopAppsSizes(id: String, args: [String: Any] = [:]) {
+        let force = args["force"] as? Bool ?? false
+        let targets = force ? desktopAppsCache : desktopAppsCache.filter { $0.size < 0 }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let sizes: [String: Int64]
+            if targets.isEmpty {
+                sizes = [:]
+            } else {
+                sizes = DesktopAppCore.shared.computeSizes(for: targets) { done, total in
+                    self.stream(id, ["done": done, "total": total])
+                }
+            }
+            var allSizes: [String: Int64] = [:]
+            for i in self.desktopAppsCache.indices {
+                let appId = self.desktopAppsCache[i].id
+                if let size = sizes[appId] {
+                    self.desktopAppsCache[i].size = size
+                }
+                if self.desktopAppsCache[i].size >= 0 {
+                    allSizes[appId] = self.desktopAppsCache[i].size
+                }
+            }
+            self.resolve(id, ["sizes": allSizes])
+        }
+    }
+
+    private func performDesktopAppsCheckOutdated(id: String) {
+        let apps = desktopAppsCache
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let updates = DesktopAppCore.shared.checkOutdated(apps: apps)
+            let byId = Dictionary(uniqueKeysWithValues: updates.map { ($0.id, $0) })
+            for i in self.desktopAppsCache.indices {
+                let appId = self.desktopAppsCache[i].id
+                if let u = byId[appId] {
+                    self.desktopAppsCache[i].outdated = u.outdated
+                    self.desktopAppsCache[i].latestVersion = u.latestVersion
+                    self.desktopAppsCache[i].updateDownloadURL = u.updateDownloadURL
+                }
+            }
+            self.resolve(id, ["updates": Self.toJSONable(updates)])
+        }
+    }
+
+    private func performDesktopAppPreviewUninstall(id: String, args: [String: Any]) {
+        guard let appId = args["id"] as? String, let app = desktopApp(byId: appId) else {
+            reject(id, "未找到该应用，请刷新列表")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let preview = DesktopAppCore.shared.previewUninstall(app: app)
+            self.resolve(id, Self.toJSONable(preview))
+        }
+    }
+
+    private func performDesktopAppUninstall(id: String, args: [String: Any]) {
+        guard let appId = args["id"] as? String, let app = desktopApp(byId: appId) else {
+            reject(id, "未找到该应用，请刷新列表")
+            return
+        }
+        let deleteMode = (args["deleteMode"] as? String) ?? "trash"
+        let selectedPaths = (args["selectedPaths"] as? [String]).map { Set($0) }
+        let selectedPerms = (args["selectedPermissions"] as? [String]).map { Set($0) }
+        let opts = DesktopAppCore.UninstallOptions(
+            deleteMode: deleteMode,
+            runNativeScript: args["runNativeScript"] as? Bool ?? false,
+            resetNetwork: args["resetNetwork"] as? Bool ?? true,
+            selectedPaths: selectedPaths,
+            selectedPermissionIds: selectedPerms
+        )
+        DesktopAppCore.shared.uninstall(app: app, options: opts, onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
+    private func performDesktopAppOpenUninstaller(id: String, args: [String: Any]) {
+        guard let appId = args["id"] as? String, let app = desktopApp(byId: appId) else {
+            reject(id, "未找到该应用，请刷新列表")
+            return
+        }
+        let ok = DesktopAppCore.shared.openNativeUninstaller(app: app)
+        if ok {
+            resolve(id, ["ok": true])
+        } else {
+            reject(id, "未找到原厂卸载程序")
+        }
+    }
+
+    private func performDesktopAppUpgrade(id: String, args: [String: Any]) {
+        guard let appId = args["id"] as? String, let app = desktopApp(byId: appId) else {
+            reject(id, "未找到该应用，请刷新列表")
+            return
+        }
+        DesktopAppCore.shared.upgrade(app: app, onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
+    // MARK: - 清理
+
+    private func previewCleanup(id: String) {
+        guard let snap = snapshot else {
+            reject(id, "请先完成扫描")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let preview = self.runner.previewCleanup(snapshot: snap)
+            self.resolve(id, Self.toJSONable(preview))
+        }
+    }
+
+    private func performCleanup(id: String) {
+        runner.runCleanup(
+            onLine: { [weak self] line in self?.stream(id, ["line": line]) },
+            completion: { [weak self] code in
+                guard let self else { return }
+                self.done(id, code)
+                self.resolve(id, ["code": code])
+            }
+        )
+    }
+
+    private func performAutoremove(id: String) {
+        runner.runAutoremove(
+            onLine: { [weak self] line in self?.stream(id, ["line": line]) },
+            completion: { [weak self] code in
+                guard let self else { return }
+                self.done(id, code)
+                self.resolve(id, ["code": code])
+            }
+        )
+    }
+
+    // MARK: - 系统能力
+
+    private func revealPath(_ path: String?) {
+        guard let path, !path.isEmpty else { return }
+        let clean = path.components(separatedBy: "\n").first ?? path
+        let expanded = (clean as NSString).expandingTildeInPath
+        if FileManager.default.fileExists(atPath: expanded) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: (expanded as NSString).deletingLastPathComponent))
+        }
+    }
+
+    private func openURL(_ urlString: String?) {
+        guard let urlString, let url = URL(string: urlString) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func copyText(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+
+    // MARK: - 回调
+
+    private func resolve(_ id: String, _ payload: Any) {
+        let json = Self.jsonString(payload)
+        let idLiteral = Self.jsonString(id)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript("window.__brew.resolve(\(idLiteral), \(json))")
+        }
+    }
+
+    private func reject(_ id: String, _ message: String) {
+        let idLiteral = Self.jsonString(id)
+        let messageLiteral = Self.jsonString(message)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript("window.__brew.reject(\(idLiteral), \(messageLiteral))")
+        }
+    }
+
+    private func stream(_ id: String, _ payload: [String: Any]) {
+        let idLiteral = Self.jsonString(id)
+        let json = Self.jsonString(payload)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript("window.__brew.stream(\(idLiteral), \(json))")
+        }
+    }
+
+    private func done(_ id: String, _ code: Int32) {
+        let idLiteral = Self.jsonString(id)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript("window.__brew.done(\(idLiteral), \(code))")
+        }
+    }
+
+    // MARK: - JSON
+
+    private static func toJSONable<T: Encodable>(_ value: T) -> Any {
+        guard let data = try? JSONEncoder().encode(value),
+              let object = try? JSONSerialization.jsonObject(with: data) else {
+            return []
+        }
+        return object
+    }
+
+    private static func jsonString(_ value: Any) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "null"
+        }
+        return text
+    }
+
+    private static func jsonString(_ value: String) -> String {
+        return jsonString(value as Any)
+    }
+
+    // MARK: - 注入脚本
+
+    private static let bridgeScript = """
+    (function () {
+      var seq = 0;
+      var pending = {};
+      window.__brew = {
+        call: function (action, args, onStream) {
+          return new Promise(function (resolve, reject) {
+            var id = 'r' + (++seq);
+            pending[id] = { resolve: resolve, reject: reject, onStream: onStream };
+            window.webkit.messageHandlers.brew.postMessage({ id: id, action: action, args: args || {} });
+          });
+        },
+        resolve: function (id, data) {
+          var entry = pending[id];
+          if (entry) { delete pending[id]; entry.resolve(data); }
+        },
+        reject: function (id, message) {
+          var entry = pending[id];
+          if (entry) { delete pending[id]; entry.reject(new Error(message)); }
+        },
+        stream: function (id, payload) {
+          var entry = pending[id];
+          if (entry && entry.onStream) { entry.onStream(payload); }
+          window.dispatchEvent(new CustomEvent('brew-stream', { detail: { id: id, payload: payload } }));
+        },
+        done: function (id, code) {
+          window.dispatchEvent(new CustomEvent('brew-done', { detail: { id: id, code: code } }));
+        }
+      };
+    })();
+    """
+}

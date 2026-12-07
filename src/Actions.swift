@@ -1,0 +1,444 @@
+import Foundation
+
+struct UninstallPreview: Codable {
+    var name: String
+    var kind: String
+    var size: Int64
+    var dependents: [String]
+    var blocked: Bool
+    var reason: String
+    var command: String
+    var requiresAdmin: Bool
+    var orphansAfter: [String]
+    var skippedOrphans: [String]
+    var orphansSize: Int64
+}
+
+struct UpgradePreview: Codable {
+    var name: String
+    var kind: String
+    var currentVersion: String
+    var targetVersion: String
+    var pinned: Bool
+    var blocked: Bool
+    var reason: String
+    var requiresAdmin: Bool
+    var command: String
+    var dependents: [String]
+    var outdatedDependents: [String]
+}
+
+struct CleanupPreviewResult: Codable {
+    var cleanupOutput: String
+    var autoremoveOutput: String
+    var autoremoveFormulae: [String]
+    var skippedFormulae: [String]
+    var autoremoveSize: Int64
+    var cacheSize: Int64
+}
+
+/// 负责所有「会改变系统状态」的操作，带全局互斥锁防止 brew 并发冲突。
+final class ActionRunner {
+    static let shared = ActionRunner()
+
+    private let busyLock = NSLock()
+    private var busy = false
+
+    /// 是否有修改类任务（升级/卸载/清理）正在执行，供退出保护使用
+    var isBusy: Bool {
+        busyLock.lock()
+        defer { busyLock.unlock() }
+        return busy
+    }
+
+    private let core = BrewCore.shared
+    private let scanner = Scanner()
+
+    /// 与 Scanner 保持一致：autoremove 时主动跳过这些基础组件
+    private let protectedBaseline: Set<String> = [
+        "ca-certificates", "openssl@3", "openssl@1.1", "pkgconf", "pkg-config"
+    ]
+
+    /// 自动清理比手动卸载更保守：Python 运行时也一并跳过
+    private func isProtectedFromAutoremove(_ name: String) -> Bool {
+        protectedBaseline.contains(name) || name.hasPrefix("python@")
+    }
+
+    // MARK: - 互斥
+
+    /// 供 PipCore 等模块共用的互斥入口
+    func acquireLock() -> Bool { acquire() }
+
+    /// 供 PipCore 等模块共用的互斥释放
+    func releaseLock() { release() }
+
+    private func acquire() -> Bool {
+        busyLock.lock()
+        defer { busyLock.unlock() }
+        if busy { return false }
+        busy = true
+        return true
+    }
+
+    private func release() {
+        busyLock.lock()
+        busy = false
+        busyLock.unlock()
+    }
+
+    // MARK: - 卸载预览
+
+    func previewUninstall(name: String, snapshot: ScanSnapshot) -> UninstallPreview? {
+        guard let pkg = snapshot.byName[name] else { return nil }
+
+        let command = pkg.kind == "cask"
+            ? "brew uninstall --cask \(name)"
+            : "brew uninstall \(name)"
+
+        let blocked = !pkg.uninstallable
+        var reason = pkg.protectionReason
+        if blocked && reason.isEmpty {
+            reason = "该包受保护，无法从界面卸载"
+        }
+
+        let allOrphans = simulateOrphans(removing: name, snapshot: snapshot)
+        let orphans = allOrphans.filter { !isProtectedFromAutoremove($0) }
+        let skipped = allOrphans.filter { isProtectedFromAutoremove($0) }
+        let orphansSize = orphans.reduce(Int64(0)) { $0 + max(0, snapshot.byName[$1]?.size ?? 0) }
+
+        let requiresAdmin = pkg.kind == "cask" && caskNeedsAdmin(name)
+
+        return UninstallPreview(
+            name: name,
+            kind: pkg.kind,
+            size: pkg.size,
+            dependents: pkg.dependents,
+            blocked: blocked,
+            reason: reason,
+            command: command,
+            requiresAdmin: requiresAdmin,
+            orphansAfter: orphans,
+            skippedOrphans: skipped,
+            orphansSize: orphansSize
+        )
+    }
+
+    /// 模拟移除某个包后，哪些依赖会变成孤立（可被 autoremove 清理）
+    private func simulateOrphans(removing name: String, snapshot: ScanSnapshot) -> [String] {
+        var revMap: [String: Set<String>] = [:]
+        for pkg in snapshot.packages where pkg.kind == "formula" {
+            for dep in pkg.dependencies {
+                revMap[dep, default: []].insert(pkg.name)
+            }
+        }
+
+        // 移除目标包的所有出边
+        guard let target = snapshot.byName[name] else { return [] }
+        for dep in target.dependencies {
+            revMap[dep]?.remove(name)
+        }
+        revMap[name] = nil
+
+        // 只有「本身就是依赖」的包才考虑
+        var orphans: [String] = []
+        for pkg in snapshot.packages where pkg.kind == "formula" {
+            guard pkg.name != name, !pkg.requested, !pkg.isLeaf else { continue }
+            if let parents = revMap[pkg.name], parents.isEmpty {
+                orphans.append(pkg.name)
+            } else if revMap[pkg.name] == nil {
+                orphans.append(pkg.name)
+            }
+        }
+        return orphans.sorted()
+    }
+
+    private func caskNeedsAdmin(_ token: String) -> Bool {
+        guard let pkg = try? core.run(["info", "--json=v2", "--cask", token], timeout: 30),
+              pkg.succeeded,
+              let data = pkg.stdout.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let casks = root["casks"] as? [[String: Any]],
+              let first = casks.first,
+              let artifacts = first["artifacts"] as? [[String: Any]] else { return false }
+        return artifacts.contains { $0["pkg"] != nil || $0["installer"] != nil }
+    }
+
+    // MARK: - 卸载执行
+
+    func uninstall(
+        name: String,
+        kind: String,
+        snapshot: ScanSnapshot,
+        onLine: @escaping (String) -> Void,
+        completion: @escaping (Int32) -> Void
+    ) {
+        guard acquire() else {
+            onLine("已有操作正在进行，请稍后再试")
+            completion(1)
+            return
+        }
+
+        // 二次校验：包必须存在且可卸载
+        guard let pkg = snapshot.byName[name] else {
+            onLine("未找到该软件包：\(name)")
+            release()
+            completion(1)
+            return
+        }
+        guard pkg.uninstallable else {
+            onLine("已阻止：\(pkg.protectionReason)")
+            release()
+            completion(1)
+            return
+        }
+
+        var args: [String] = ["uninstall"]
+        if kind == "cask" { args.append("--cask") }
+        args.append(name)
+
+        onLine("$ brew " + args.joined(separator: " "))
+
+        let needsAdmin = kind == "cask" && caskNeedsAdmin(name)
+
+        if needsAdmin {
+            onLine("该应用通过 pkg 安装，brew 将在需要时申请管理员权限，请在弹出的密码框输入登录密码…")
+            runWithAskpass(action: "卸载 \(name)", args: args, onLine: onLine) { code in
+                self.release()
+                completion(code)
+            }
+            return
+        }
+
+        core.stream(args, onLine: onLine) { code in
+            self.release()
+            completion(code)
+        }
+    }
+
+    /// 非交互提权：Homebrew 拒绝以 root 运行，必须以普通用户身份执行 brew，
+    /// 通过 SUDO_ASKPASS 让 brew 内部 sudo 调用助手脚本弹出系统密码框。
+    /// 用户取消时 sudo 认证失败，brew 以非零退出码结束，不做任何修改。
+    private func runWithAskpass(
+        action: String,
+        args: [String],
+        onLine: @escaping (String) -> Void,
+        completion: @escaping (Int32) -> Void
+    ) {
+        guard let askpass = makeAskpassHelper(action: action) else {
+            onLine("无法创建权限助手脚本，操作中止")
+            completion(1)
+            return
+        }
+
+        core.stream(
+            args,
+            timeout: 1800,
+            extraEnvironment: ["SUDO_ASKPASS": askpass],
+            onLine: onLine
+        ) { code in
+            try? FileManager.default.removeItem(atPath: askpass)
+            completion(code)
+        }
+    }
+
+    /// 生成临时的 SUDO_ASKPASS 助手脚本：调用 osascript 弹出密码框并返回输入
+    private func makeAskpassHelper(action: String) -> String? {
+        let script = """
+        #!/bin/bash
+        /usr/bin/osascript -e 'display dialog "Brew Manager 正在\(action)，需要管理员权限，请输入登录密码：" with title "Brew Manager" default answer "" with hidden answer' -e 'return text returned of result' 2>/dev/null
+        """
+        let path = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("brew-manager-askpass-\(UUID().uuidString).sh")
+        do {
+            try script.write(toFile: path, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+            return path
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - 清理
+
+    private func parseAutoremove(_ output: String) -> [String] {
+        var candidates: [String] = []
+        var collecting = false
+        for line in output.split(separator: "\n").map(String.init) {
+            if line.contains("Would autoremove") || line.contains("would be removed") {
+                collecting = true
+                continue
+            }
+            guard collecting else { continue }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("==>") { continue }
+            if trimmed.hasPrefix("Would") || trimmed.hasPrefix("This operation") { break }
+            if !trimmed.contains(" ") {
+                candidates.append(trimmed)
+            }
+        }
+        return candidates
+    }
+
+    private func autoremoveCandidates() -> [String] {
+        guard let result = try? core.run(["autoremove", "-n"], timeout: 180), result.succeeded else { return [] }
+        return parseAutoremove(result.combined)
+    }
+
+    func previewCleanup(snapshot: ScanSnapshot) -> CleanupPreviewResult {
+        let cleanup = (try? core.run(["cleanup", "-n"], timeout: 180))?.combined ?? ""
+        let autoremove = (try? core.run(["autoremove", "-n"], timeout: 180))?.combined ?? ""
+        let candidates = parseAutoremove(autoremove).filter { !isProtectedFromAutoremove($0) }
+        let skipped = parseAutoremove(autoremove).filter { isProtectedFromAutoremove($0) }
+
+        let autoremoveSize = candidates.reduce(Int64(0)) { $0 + max(0, snapshot.byName[$1]?.size ?? 0) }
+
+        return CleanupPreviewResult(
+            cleanupOutput: cleanup.trimmingCharacters(in: .whitespacesAndNewlines),
+            autoremoveOutput: autoremove.trimmingCharacters(in: .whitespacesAndNewlines),
+            autoremoveFormulae: candidates,
+            skippedFormulae: skipped,
+            autoremoveSize: autoremoveSize,
+            cacheSize: scanner.cacheSize()
+        )
+    }
+
+    func runCleanup(onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
+        guard acquire() else {
+            onLine("已有操作正在进行，请稍后再试")
+            completion(1)
+            return
+        }
+        onLine("$ brew cleanup")
+        core.stream(["cleanup"], onLine: onLine) { code in
+            self.release()
+            completion(code)
+        }
+    }
+
+    func runAutoremove(onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
+        guard acquire() else {
+            onLine("已有操作正在进行，请稍后再试")
+            completion(1)
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { self.release() }
+
+            let all = self.autoremoveCandidates()
+            // 跳过受保护的基础组件，逐包确认，避免 autoremove 一次性误删关键依赖
+            let targets = all.filter { !self.isProtectedFromAutoremove($0) }
+            let skipped = all.count - targets.count
+
+            if targets.isEmpty {
+                onLine(all.isEmpty ? "没有需要清理的孤立依赖" : "候选均为基础组件，已跳过")
+                completion(0)
+                return
+            }
+
+            onLine("将清理 \(targets.count) 个孤立依赖" + (skipped > 0 ? "，跳过 \(skipped) 个基础组件" : ""))
+
+            var failed = 0
+            for name in targets {
+                onLine("$ brew uninstall \(name)")
+                guard let result = try? self.core.run(["uninstall", name], timeout: 300) else {
+                    onLine("✗ \(name) 执行失败")
+                    failed += 1
+                    continue
+                }
+                let text = result.combined.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { onLine(text) }
+                if !result.succeeded { failed += 1 }
+            }
+
+            onLine(failed == 0 ? "✓ 孤立依赖清理完成" : "部分包未能清理，共 \(failed) 个失败")
+            completion(failed == 0 ? 0 : 1)
+        }
+    }
+
+    // MARK: - 升级
+
+    func previewUpgrade(name: String, snapshot: ScanSnapshot) -> UpgradePreview? {
+        guard let pkg = snapshot.byName[name] else { return nil }
+
+        let command = pkg.kind == "cask"
+            ? "brew upgrade --cask \(name)"
+            : "brew upgrade \(name)"
+
+        var blocked = false
+        var reason = ""
+        if pkg.pinned {
+            blocked = true
+            reason = "该包已被 pin 固定版本，Homebrew 不会升级它"
+        } else if !pkg.outdated {
+            blocked = true
+            reason = "当前已是最新版本"
+        }
+
+        // Homebrew 7 升级单包时会连带处理依赖它的包（dependants may also be upgraded），
+        // 必须在确认前把范围如实呈现给用户
+        let dependents = pkg.dependents
+        let outdatedDependents = dependents.filter { snapshot.byName[$0]?.outdated == true }
+
+        return UpgradePreview(
+            name: name,
+            kind: pkg.kind,
+            currentVersion: pkg.version,
+            targetVersion: pkg.latestVersion,
+            pinned: pkg.pinned,
+            blocked: blocked,
+            reason: reason,
+            requiresAdmin: pkg.kind == "cask" && caskNeedsAdmin(name),
+            command: command,
+            dependents: dependents,
+            outdatedDependents: outdatedDependents
+        )
+    }
+
+    func upgrade(
+        name: String,
+        kind: String,
+        snapshot: ScanSnapshot,
+        onLine: @escaping (String) -> Void,
+        completion: @escaping (Int32) -> Void
+    ) {
+        guard acquire() else {
+            onLine("已有操作正在进行，请稍后再试")
+            completion(1)
+            return
+        }
+
+        guard let pkg = snapshot.byName[name] else {
+            onLine("未找到该软件包：\(name)")
+            release()
+            completion(1)
+            return
+        }
+        guard pkg.outdated, !pkg.pinned else {
+            onLine("已阻止：\(pkg.pinned ? "该包已被固定版本" : "当前已是最新版本")")
+            release()
+            completion(1)
+            return
+        }
+
+        var args = ["upgrade"]
+        if kind == "cask" { args.append("--cask") }
+        args.append(name)
+
+        onLine("$ brew " + args.joined(separator: " "))
+
+        if kind == "cask" && caskNeedsAdmin(name) {
+            onLine("该应用通过 pkg 安装，brew 将在需要时申请管理员权限，请在弹出的密码框输入登录密码…")
+            runWithAskpass(action: "升级 \(name)", args: args, onLine: onLine) { code in
+                self.release()
+                completion(code)
+            }
+            return
+        }
+
+        core.stream(args, timeout: 1800, onLine: onLine) { code in
+            self.release()
+            completion(code)
+        }
+    }
+}

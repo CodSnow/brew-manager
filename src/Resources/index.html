@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brew Manager</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- 侧边栏 -->
+  <aside id="sidebar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 8h9v5a4.5 4.5 0 0 1-4.5 4.5h0A4.5 4.5 0 0 1 6 13V8Z"/>
+          <path d="M15 9h1.8a2.2 2.2 0 0 1 0 4.4H15"/>
+          <path d="M7 21h8"/>
+          <path d="M9 5.2c0-.8.7-1 .7-1.8M12 5.2c0-.8.7-1 .7-1.8"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-title">Brew Manager</div>
+        <div class="brand-sub" id="brand-sub">Homebrew 管理器</div>
+      </div>
+    </div>
+
+    <nav class="nav" id="nav">
+      <button class="nav-item active" data-filter="all">
+        <span class="nav-label">全部软件</span>
+        <span class="nav-count" id="count-all">—</span>
+      </button>
+      <button class="nav-item" data-filter="requested">
+        <span class="nav-label">主动安装</span>
+        <span class="nav-count" id="count-requested">—</span>
+      </button>
+      <button class="nav-item" data-filter="dependency">
+        <span class="nav-label">依赖组件</span>
+        <span class="nav-count" id="count-dependency">—</span>
+      </button>
+      <button class="nav-item" data-filter="outdated">
+        <span class="nav-label">可升级</span>
+        <span class="nav-count" id="count-outdated">—</span>
+      </button>
+      <button class="nav-item" data-filter="removable">
+        <span class="nav-label">可安全卸载</span>
+        <span class="nav-count" id="count-removable">—</span>
+      </button>
+    </nav>
+
+    <div class="nav-section-title">空间</div>
+    <nav class="nav" id="nav-space">
+      <button class="nav-item" data-filter="largest">
+        <span class="nav-label">占用最大</span>
+        <span class="nav-count" id="count-largest">Top 20</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="meta-line"><span>Homebrew</span><span id="meta-version">—</span></div>
+      <div class="meta-line"><span>安装前缀</span><span id="meta-prefix" class="mono">—</span></div>
+      <button class="cleanup-entry" id="btn-cleanup">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/>
+        </svg>
+        <span>清理缓存与孤立依赖</span>
+      </button>
+      <div class="app-version-box">
+        <div class="app-version-label">Brew Manager</div>
+        <div class="app-version-value" id="app-version" title="v—">v—</div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- 主区 -->
+  <main id="main">
+    <header id="toolbar">
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>
+        </svg>
+        <input id="search" type="text" placeholder="搜索名称、描述或路径" autocomplete="off" spellcheck="false">
+        <button id="search-clear" class="search-clear" hidden>✕</button>
+      </div>
+
+      <div class="view-switch" id="view-switch">
+        <button data-view="list" class="active">按包</button>
+        <button data-view="cluster">按依赖簇</button>
+        <button data-view="apps">桌面应用</button>
+        <button data-view="pip">Python 包</button>
+        <button data-view="npm">npm 缓存</button>
+      </div>
+
+      <div class="toolbar-right">
+        <button class="icon-btn" id="btn-refresh" title="重新扫描">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section id="stats">
+      <div class="stat-card">
+        <div class="stat-label">总占用</div>
+        <div class="stat-value" id="stat-total">—</div>
+        <div class="stat-foot" id="stat-total-foot">Cellar + Caskroom</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">软件包</div>
+        <div class="stat-value" id="stat-count">—</div>
+        <div class="stat-foot" id="stat-count-foot">formula / cask</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">可升级</div>
+        <div class="stat-value" id="stat-outdated">—</div>
+        <div class="stat-foot">当前版本之后有新版本</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">可清理</div>
+        <div class="stat-value" id="stat-cache">—</div>
+        <div class="stat-foot">下载缓存</div>
+      </div>
+    </section>
+
+    <section id="content">
+      <div id="list-view">
+        <div class="table-head" id="table-head">
+          <div class="col-check"></div>
+          <div class="col-name sortable" data-sort="name">名称</div>
+          <div class="col-version">版本</div>
+          <div class="col-size sortable" data-sort="size">占用</div>
+          <div class="col-date sortable" data-sort="date">安装时间</div>
+          <div class="col-origin">来源</div>
+          <div class="col-status">状态</div>
+        </div>
+        <div class="table-body" id="table-body"></div>
+        <div class="empty-state" id="empty-state" hidden>
+          <div class="empty-title">没有匹配的软件包</div>
+          <div class="empty-sub">换个关键词或筛选条件试试</div>
+        </div>
+      </div>
+
+      <div id="cluster-view" hidden>
+        <div class="cluster-hint">每个「主动安装」的包连同它独占的依赖算作一组，展示卸载后真正能释放的空间。</div>
+        <div class="cluster-grid" id="cluster-grid"></div>
+      </div>
+
+      <div id="npm-view" hidden>
+        <div class="npm-filters" id="npm-filters">
+          <button data-npm-tab="npx" class="active">npx 运行缓存</button>
+          <button data-npm-tab="data">工具数据目录</button>
+        </div>
+        <div id="npm-npx-view">
+          <div class="npm-summary">
+            <div class="npm-card">
+              <div class="stat-label">npx 运行缓存</div>
+              <div class="stat-value" id="npm-npx-total">—</div>
+              <div class="stat-foot" id="npm-npx-count">—</div>
+            </div>
+            <div class="npm-card">
+              <div class="stat-label">npm 下载缓存</div>
+              <div class="stat-value" id="npm-cacache">—</div>
+              <div class="stat-foot">可由 npm 官方命令清理</div>
+            </div>
+            <div class="npm-card">
+              <div class="stat-label">全局目录</div>
+              <div class="stat-value" style="font-size:13px" id="npm-global-path">—</div>
+              <div class="stat-foot" id="npm-global-note">—</div>
+            </div>
+            <div class="npm-card">
+              <div class="stat-label">操作</div>
+              <button class="btn ghost npm-action-btn" id="npm-clean-cacache">清理下载缓存</button>
+              <div class="stat-foot">仅 npx/下载缓存，不动全局</div>
+            </div>
+          </div>
+          <div class="npm-table-head">
+            <div class="npm-col-pkg">工具包</div>
+            <div class="npm-col-size">占用</div>
+            <div class="npm-col-time">最后使用</div>
+            <div class="npm-col-hash">缓存标识</div>
+            <div class="npm-col-ops">操作</div>
+          </div>
+          <div class="npm-table-body" id="npm-npx-body"></div>
+        </div>
+        <div id="npm-data-view" hidden>
+          <div class="cluster-hint">项目内工具生成的数据目录，删除后可由工具重新生成（如 gitnexus 重新 analyze 重建索引）。</div>
+          <div class="npm-table-head">
+            <div class="npm-col-pkg">项目</div>
+            <div class="npm-col-size">占用</div>
+            <div class="npm-col-time">索引时间</div>
+            <div class="npm-col-hash">数据目录</div>
+            <div class="npm-col-ops">操作</div>
+          </div>
+          <div class="npm-table-body" id="npm-data-body"></div>
+        </div>
+      </div>
+
+      <div id="apps-view" hidden>
+        <div class="apps-toolbar">
+          <div class="apps-head">
+            <div class="apps-title">正常安装的桌面应用</div>
+            <div class="apps-sub" id="apps-sub">扫描 /Applications 与 ~/Applications 中非 Homebrew 管理的应用</div>
+          </div>
+          <div class="apps-actions">
+            <button class="btn ghost" id="apps-check">检查更新</button>
+          </div>
+        </div>
+        <div class="apps-table-head">
+          <div class="apps-col-name">应用</div>
+          <div class="apps-col-ver">版本</div>
+          <div class="apps-col-size">占用</div>
+          <div class="apps-col-src">来源</div>
+          <div class="apps-col-status">状态</div>
+          <div class="apps-col-ops">操作</div>
+        </div>
+        <div class="apps-table-body" id="apps-table-body"></div>
+      </div>
+
+      <div id="pip-view" hidden>
+        <div class="pip-wrap">
+          <aside class="pip-envs" id="pip-envs"></aside>
+          <div class="pip-main">
+            <div class="pip-toolbar">
+              <div class="pip-env-head">
+                <div class="pip-env-title" id="pip-env-title">选择左侧环境</div>
+                <div class="pip-env-path mono" id="pip-env-path"></div>
+              </div>
+              <button class="btn ghost" id="pip-check" disabled>检查更新</button>
+            </div>
+            <div class="pip-table-head">
+              <div class="pip-col-name">包名</div>
+              <div class="pip-col-ver">当前版本</div>
+              <div class="pip-col-size">占用</div>
+              <div class="pip-col-src">来源</div>
+              <div class="pip-col-status">状态</div>
+              <div class="pip-col-ops">操作</div>
+            </div>
+            <div class="pip-table-body" id="pip-table-body"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer id="statusbar">
+      <div class="status-left">
+        <span class="status-dot" id="status-dot"></span>
+        <span id="status-text">正在读取 Homebrew 数据…</span>
+      </div>
+      <div class="status-right">
+        <button class="btn danger batch-btn" id="btn-batch" hidden>卸载选中</button>
+        <div class="size-progress" id="size-progress" hidden>
+          <div class="size-progress-bar"><span id="size-progress-fill"></span></div>
+          <span id="size-progress-text">统计占用…</span>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <!-- 详情抽屉 -->
+  <aside id="drawer" class="drawer hidden">
+    <div class="drawer-head">
+      <div class="drawer-title-wrap">
+        <div class="drawer-mark" id="drawer-mark"></div>
+        <div>
+          <div class="drawer-title" id="drawer-name">—</div>
+          <div class="drawer-sub" id="drawer-version">—</div>
+        </div>
+      </div>
+      <button class="icon-btn" id="drawer-close">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+
+    <div class="drawer-body" id="drawer-body"></div>
+
+    <div class="drawer-foot" id="drawer-foot"></div>
+  </aside>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

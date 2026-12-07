@@ -1,0 +1,2392 @@
+(() => {
+  'use strict';
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+  const call = (action, args, onStream) => window.__brew.call(action, args, onStream);
+
+  const state = {
+    packages: [],
+    clusters: [],
+    overview: {},
+    pip: { envs: [], current: null, packages: [], loaded: false, checking: false },
+    npm: { overview: null, data: [], loaded: false, tab: 'npx' },
+    apps: { list: [], loaded: false, checking: false, hasMas: false },
+    filter: 'all',
+    query: '',
+    sort: { key: 'size', dir: 'desc' },
+    view: 'list',
+    selected: new Set(),
+    current: null,
+    busy: false,
+  };
+
+  /* ---------------- 工具 ---------------- */
+
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtBytes(n) {
+    if (n == null || n < 0) return '—';
+    if (n === 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = n;
+    let i = 0;
+    while (value >= 1024 && i < units.length - 1) {
+      value /= 1024;
+      i += 1;
+    }
+    const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+    return `${value.toFixed(digits)} ${units[i]}`;
+  }
+
+  function fmtDate(ts) {
+    if (!ts) return '—';
+    const date = new Date(ts * 1000);
+    if (Number.isNaN(date.getTime())) return '—';
+    const days = (Date.now() - date.getTime()) / 86400000;
+    if (days < 1) return '今天';
+    if (days < 2) return '昨天';
+    if (days < 30) return `${Math.floor(days)} 天前`;
+    const pad = (v) => String(v).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  function sizeMethodLabel(m) {
+    switch (m) {
+      case 'pkgutil': return 'pkg 收据 · 精确';
+      case 'artifacts': return '含应用本体';
+      case 'caskroom': return '仅安装源';
+      case 'cellar': return 'Cellar 完整目录';
+      default: return '—';
+    }
+  }
+
+  function toast(message) {
+    const root = $('#toast-root');
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = message;
+    root.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity .2s ease';
+      setTimeout(() => el.remove(), 220);
+    }, 2200);
+  }
+
+  function setStatus(text, mode) {
+    $('#status-text').textContent = text;
+    const dot = $('#status-dot');
+    dot.className = 'status-dot' + (mode ? ` ${mode}` : '');
+  }
+
+  let activeRefreshCount = 0;
+
+  function setListLoading(container, active, text) {
+    if (!container) return;
+    const refreshBtn = $('#btn-refresh');
+
+    if (active) {
+      if (!container.dataset.loadingActive) {
+        container.dataset.loadingActive = '1';
+        activeRefreshCount += 1;
+        if (refreshBtn) refreshBtn.classList.add('spinning');
+      }
+      const hasRows = !!container.querySelector('[data-row-key], .pip-env-item');
+      if (!hasRows) {
+        let initEl = container.querySelector('.list-init-loader');
+        if (!initEl) {
+          container.innerHTML = `<div class="pip-loading list-init-loader"><div><div class="spinner"></div><div class="list-init-text" style="margin-top:8px">${esc(text || '正在加载…')}</div></div></div>`;
+        } else {
+          const t = initEl.querySelector('.list-init-text');
+          if (t && text) t.textContent = text;
+        }
+      } else {
+        container.classList.add('is-refreshing');
+        let bar = container.querySelector(':scope > .list-loading-bar');
+        if (!bar) {
+          bar = document.createElement('div');
+          bar.className = 'list-loading-bar';
+          bar.innerHTML = '<div class="list-loading-pill"><span class="mini-spinner"></span><span class="list-loading-label"></span></div>';
+          container.prepend(bar);
+        }
+        bar.classList.remove('fading');
+        const lbl = bar.querySelector('.list-loading-label');
+        if (lbl) lbl.textContent = text || '正在刷新列表…';
+      }
+    } else {
+      if (container.dataset.loadingActive) {
+        delete container.dataset.loadingActive;
+        activeRefreshCount = Math.max(0, activeRefreshCount - 1);
+        if (refreshBtn && activeRefreshCount === 0) refreshBtn.classList.remove('spinning');
+      }
+      container.classList.remove('is-refreshing');
+      const initEl = container.querySelector('.list-init-loader');
+      if (initEl) initEl.remove();
+      const bar = container.querySelector(':scope > .list-loading-bar');
+      if (bar) {
+        bar.classList.add('fading');
+        setTimeout(() => {
+          if (bar.classList.contains('fading')) bar.remove();
+        }, 160);
+      }
+    }
+  }
+
+  function patchKeyedRows(container, items, { getKey, getSig, buildRowHtml, emptyHtml, animateRemove = false }) {
+    if (!container) return;
+    const initEl = container.querySelector('.list-init-loader');
+    if (initEl) initEl.remove();
+    const bootEl = container.querySelector('.loading-block');
+    if (bootEl) bootEl.remove();
+
+    if (!items || !items.length) {
+      Array.from(container.querySelectorAll(':scope > [data-row-key]')).forEach((el) => el.remove());
+      const prevEmpty = container.querySelector(':scope > .list-empty-state');
+      if (emptyHtml) {
+        if (prevEmpty) prevEmpty.innerHTML = emptyHtml;
+        else {
+          const emptyEl = document.createElement('div');
+          emptyEl.className = 'pip-loading list-empty-state';
+          emptyEl.innerHTML = emptyHtml;
+          container.appendChild(emptyEl);
+        }
+      } else if (prevEmpty) {
+        prevEmpty.remove();
+      }
+      return;
+    }
+
+    const prevEmpty = container.querySelector(':scope > .list-empty-state');
+    if (prevEmpty) prevEmpty.remove();
+
+    const prevScroll = container.scrollTop;
+    const existingMap = new Map();
+    for (const child of Array.from(container.children)) {
+      if (child.dataset && child.dataset.rowKey && !child.classList.contains('row-leaving')) {
+        existingMap.set(child.dataset.rowKey, child);
+      }
+    }
+
+    let cursor = container.firstElementChild;
+    while (cursor && (cursor.classList.contains('list-loading-bar') || cursor.classList.contains('row-leaving'))) {
+      cursor = cursor.nextElementSibling;
+    }
+
+    for (const item of items) {
+      const key = String(getKey(item));
+      const sig = String(getSig(item));
+      let el = existingMap.get(key);
+
+      if (el) {
+        existingMap.delete(key);
+        if (el.dataset.sig !== sig) {
+          const oldImg = el.querySelector('img.apps-icon');
+          const tpl = document.createElement('template');
+          tpl.innerHTML = buildRowHtml(item).trim();
+          const nextEl = tpl.content.firstElementChild;
+          if (oldImg && nextEl) {
+            const newImg = nextEl.querySelector('img.apps-icon');
+            if (newImg && oldImg.getAttribute('src') === newImg.getAttribute('src')) {
+              newImg.replaceWith(oldImg);
+            }
+          }
+          if (nextEl) {
+            el.className = nextEl.className;
+            for (const attr of Array.from(nextEl.attributes)) {
+              if (attr.name !== 'class' && attr.name !== 'data-row-key' && attr.name !== 'data-sig') {
+                el.setAttribute(attr.name, attr.value);
+              }
+            }
+            el.replaceChildren(...nextEl.childNodes);
+          }
+          el.dataset.sig = sig;
+        }
+      } else {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = buildRowHtml(item).trim();
+        el = tpl.content.firstElementChild;
+        el.dataset.rowKey = key;
+        el.dataset.sig = sig;
+      }
+
+      while (cursor && cursor.classList.contains('row-leaving')) {
+        cursor = cursor.nextElementSibling;
+      }
+      if (cursor === el) {
+        cursor = cursor.nextElementSibling;
+      } else {
+        container.insertBefore(el, cursor);
+      }
+    }
+
+    const canAnimate = animateRemove && existingMap.size > 0 && existingMap.size <= 5;
+    for (const stale of existingMap.values()) {
+      if (canAnimate) {
+        stale.classList.add('row-leaving');
+        setTimeout(() => stale.remove(), 190);
+      } else {
+        stale.remove();
+      }
+    }
+
+    if (prevScroll > 0 && Math.abs(container.scrollTop - prevScroll) > 1) {
+      container.scrollTop = prevScroll;
+    }
+  }
+
+  /* ---------------- 数据 ---------------- */
+
+  async function scan(opts = {}) {
+    const { force = false, animateRemove = false } = opts;
+    const targetList = state.view === 'cluster' ? $('#cluster-grid') : $('#table-body');
+    const isInitial = !state.packages.length;
+    setListLoading(targetList, true, isInitial ? '正在读取 Homebrew 数据…' : '正在刷新软件列表…');
+    setStatus(isInitial ? '正在读取 Homebrew 数据…' : '正在同步软件列表…', 'busy');
+
+    try {
+      const data = await call('scan', { force });
+      state.packages = data.packages || [];
+      state.clusters = data.clusters || [];
+      state.overview = data.overview || {};
+      state.selected.clear();
+      renderAll({ animateRemove });
+
+      const needsSize = force || state.packages.some((p) => p.size == null || p.size < 0);
+      if (needsSize) {
+        setStatus('扫描完成，正在统计磁盘占用…', 'busy');
+        await computeSizes({ force });
+      } else {
+        setStatus(`已就绪 · ${state.packages.length} 个软件包 · ${state.overview.brewVersion || 'Homebrew'}`, 'ok');
+      }
+    } finally {
+      setListLoading(targetList, false);
+    }
+  }
+
+  async function computeSizes(opts = {}) {
+    const { force = false } = opts;
+    $('#size-progress').hidden = false;
+    $('#size-progress-fill').style.width = '0%';
+    $('#size-progress-text').textContent = '统计占用…';
+    try {
+      const data = await call('computeSizes', { force }, (payload) => {
+        if (payload && payload.done) {
+          const pct = Math.round((payload.done / payload.total) * 100);
+          $('#size-progress-fill').style.width = `${pct}%`;
+          $('#size-progress-text').textContent = `${payload.done}/${payload.total}`;
+        }
+      });
+      if (data.sizes) {
+        for (const pkg of state.packages) {
+          if (data.sizes[pkg.name] != null) pkg.size = data.sizes[pkg.name];
+          if (data.methods && data.methods[pkg.name] != null) pkg.sizeMethod = data.methods[pkg.name];
+        }
+      }
+      state.clusters = data.clusters || state.clusters;
+      state.overview = data.overview || state.overview;
+      renderAll();
+      setStatus(`已就绪 · ${state.packages.length} 个软件包 · ${state.overview.brewVersion || 'Homebrew'}`, 'ok');
+    } catch (err) {
+      setStatus(`统计占用失败：${err.message}`, 'error');
+    } finally {
+      setTimeout(() => { $('#size-progress').hidden = true; }, 600);
+    }
+  }
+
+  /* ---------------- 渲染 ---------------- */
+
+  function renderAll(opts = {}) {
+    renderOverview();
+    renderSidebar();
+    renderTable(opts);
+    renderClusters(opts);
+    if (state.current) {
+      const fresh = state.packages.find((p) => p.id === state.current.id);
+      if (fresh) openDetail(fresh, true);
+      else closeDrawer();
+    }
+  }
+
+  function renderOverview() {
+    const o = state.overview;
+    $('#stat-total').textContent = fmtBytes(o.totalSize || 0);
+    $('#stat-total-foot').textContent = `Cellar ${fmtBytes(o.cellarSize || 0)} · Caskroom ${fmtBytes(o.caskroomSize || 0)}`;
+    $('#stat-count').textContent = `${(o.formulaCount || 0) + (o.caskCount || 0)}`;
+    $('#stat-count-foot').textContent = `${o.formulaCount || 0} formula · ${o.caskCount || 0} cask`;
+    $('#stat-outdated').textContent = `${o.outdatedCount || 0}`;
+    $('#stat-cache').textContent = fmtBytes(o.cacheSize || 0);
+
+    $('#meta-version').textContent = (o.brewVersion || '—').replace(/^Homebrew\s*/, '');
+    $('#meta-prefix').textContent = o.prefix || '—';
+    $('#meta-prefix').title = o.prefix || '';
+    $('#brand-sub').textContent = o.prefix ? `Homebrew @ ${o.prefix}` : 'Homebrew 管理器';
+  }
+
+  function renderSidebar() {
+    const list = state.packages;
+    $('#count-all').textContent = list.length;
+    $('#count-requested').textContent = list.filter((p) => p.requested).length;
+    $('#count-dependency').textContent = list.filter((p) => !p.requested).length;
+    $('#count-outdated').textContent = list.filter((p) => p.outdated).length;
+    $('#count-removable').textContent = list.filter((p) => p.uninstallable).length;
+  }
+
+  function filteredPackages() {
+    let list = state.packages;
+
+    switch (state.filter) {
+      case 'requested': list = list.filter((p) => p.requested); break;
+      case 'dependency': list = list.filter((p) => !p.requested); break;
+      case 'outdated': list = list.filter((p) => p.outdated); break;
+      case 'removable': list = list.filter((p) => p.uninstallable); break;
+      case 'largest': list = [...list].sort((a, b) => (b.size || 0) - (a.size || 0)); break;
+      default: break;
+    }
+
+    const q = state.query.trim().toLowerCase();
+    if (q) {
+      list = list.filter((p) =>
+        p.name.toLowerCase().includes(q)
+        || (p.desc || '').toLowerCase().includes(q)
+        || (p.path || '').toLowerCase().includes(q)
+        || (p.dependencies || []).some((d) => d.toLowerCase().includes(q))
+      );
+    }
+
+    if (state.filter === 'largest') return list.slice(0, 20);
+
+    const { key, dir } = state.sort;
+    list = [...list].sort((a, b) => {
+      let cmp = 0;
+      if (key === 'name') cmp = a.name.localeCompare(b.name);
+      else if (key === 'size') cmp = (a.size || 0) - (b.size || 0);
+      else if (key === 'date') cmp = (a.installedAt || 0) - (b.installedAt || 0);
+      return dir === 'asc' ? cmp : -cmp;
+    });
+    return list;
+  }
+
+  function renderTable(opts = {}) {
+    const list = filteredPackages();
+    const tbody = $('#table-body');
+    const empty = $('#empty-state');
+
+    if (!list.length) {
+      patchKeyedRows(tbody, [], { getKey: () => '', getSig: () => '', buildRowHtml: () => '' });
+      empty.hidden = false;
+      updateSelectionStatus();
+      return;
+    }
+    empty.hidden = true;
+
+    const maxSize = Math.max(1, ...list.map((p) => Math.max(0, p.size || 0)));
+
+    patchKeyedRows(tbody, list, {
+      animateRemove: !!opts.animateRemove,
+      getKey: (p) => p.id,
+      getSig: (p) => `${p.version}|${p.size}|${p.outdated ? 1 : 0}|${p.uninstallable ? 1 : 0}|${p.requested ? 1 : 0}|${state.selected.has(p.id) ? 1 : 0}|${maxSize}`,
+      buildRowHtml: (p) => {
+        const size = p.size;
+        const known = size != null && size >= 0;
+        const ratio = known && maxSize > 0 ? Math.sqrt(size / maxSize) * 100 : 0;
+        const checked = state.selected.has(p.id);
+
+        let statusBadge = '<span class="badge gray">依赖</span>';
+        if (p.outdated) statusBadge = '<span class="badge orange"><span class="dot"></span>可升级</span>';
+        else if (!p.uninstallable) statusBadge = '<span class="badge gray">受保护</span>';
+        else if (p.requested) statusBadge = '<span class="badge green"><span class="dot"></span>可卸载</span>';
+
+        const initial = p.kind === 'cask' ? 'A' : '⌘';
+
+        return `
+          <div class="pkg-row${checked ? ' checked-row' : ''}" data-id="${esc(p.id)}">
+            <div class="col-check">
+              <div class="checkbox${checked ? ' checked' : ''}" data-check="${esc(p.id)}"></div>
+            </div>
+            <div class="col-name">
+              <div class="name-cell">
+                <div class="pkg-avatar ${p.kind}">${initial}</div>
+                <div class="name-text">
+                  <div class="name-main">${esc(p.name)}</div>
+                  <div class="name-sub">${esc(p.desc || (p.kind === 'cask' ? '图形应用' : '命令行组件'))}</div>
+                </div>
+              </div>
+            </div>
+            <div class="col-version" title="${esc(p.version)}">${esc(p.version || '—')}</div>
+            <div class="col-size">
+              <div class="size-text${known ? '' : ' unknown'}">${known ? fmtBytes(size) : '统计中'}</div>
+              <div class="size-bar"><span style="width:${ratio.toFixed(1)}%"></span></div>
+            </div>
+            <div class="col-date">${fmtDate(p.installedAt)}</div>
+            <div class="col-origin">
+              ${p.requested
+                ? '<span class="badge blue">主动</span>'
+                : '<span class="badge gray">依赖</span>'}
+            </div>
+            <div class="col-status">${statusBadge}</div>
+          </div>`;
+      },
+    });
+
+    updateSelectionStatus();
+  }
+
+  function renderClusters(opts = {}) {
+    const grid = $('#cluster-grid');
+    let clusters = state.clusters || [];
+    const q = state.query.trim().toLowerCase();
+    if (q) clusters = clusters.filter((c) => c.root.toLowerCase().includes(q));
+    const max = Math.max(1, ...clusters.map((c) => Math.max(0, c.size)));
+
+    patchKeyedRows(grid, clusters, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: q ? '没有匹配的依赖簇' : '暂无数据',
+      getKey: (c) => c.root,
+      getSig: (c) => `${c.size}|${c.exclusiveCount}|${c.sharedCount}|${c.members.length}|${c.uninstallable ? 1 : 0}|${max}`,
+      buildRowHtml: (c) => {
+        const ratio = max > 0 ? (Math.max(0, c.size) / max) * 100 : 0;
+        return `
+          <div class="cluster-card" data-root="${esc(c.root)}">
+            <div class="cluster-top">
+              <div class="cluster-name">${esc(c.root)}</div>
+              <div class="cluster-size">${fmtBytes(c.size)}</div>
+            </div>
+            <div class="cluster-meta">
+              ${c.kind === 'cask' ? '图形应用' : `独占依赖 ${c.exclusiveCount} 个 · 共享依赖 ${c.sharedCount} 个`}
+              <br>共 ${c.members.length} 个包 · ${c.uninstallable ? '可整体卸载' : '受依赖保护'}
+            </div>
+            <div class="cluster-bar"><span style="width:${ratio.toFixed(1)}%"></span></div>
+          </div>`;
+      },
+    });
+  }
+
+  function updateSelectionStatus() {
+    const count = state.selected.size;
+    const batchBtn = $('#btn-batch');
+
+    if (count === 0) {
+      setStatus(`已就绪 · ${state.packages.length} 个软件包`, 'ok');
+      if (batchBtn) batchBtn.hidden = true;
+      return;
+    }
+    let total = 0;
+    let removable = 0;
+    for (const pkg of state.packages) {
+      if (!state.selected.has(pkg.id)) continue;
+      total += Math.max(0, pkg.size || 0);
+      if (pkg.uninstallable) removable += 1;
+    }
+    setStatus(`已选择 ${count} 项，合计 ${fmtBytes(total)}${removable < count ? `（其中 ${removable} 项可卸载）` : ''}`, 'ok');
+    if (batchBtn) {
+      batchBtn.hidden = false;
+      batchBtn.disabled = removable === 0;
+    }
+  }
+
+  /* ---------------- 详情 ---------------- */
+
+  function openDetail(pkg, keepScroll) {
+    if (!pkg) return;
+    state.current = pkg;
+
+    const drawer = $('#drawer');
+    const scrollTop = keepScroll ? $('.drawer-body').scrollTop : 0;
+
+    $('#drawer-name').textContent = pkg.name;
+    $('#drawer-version').textContent = [
+      pkg.kind === 'cask' ? '图形应用' : '命令行包',
+      pkg.version
+    ].filter(Boolean).join(' · ');
+
+    const mark = $('#drawer-mark');
+    if (pkg.icon) {
+      mark.innerHTML = `<img class="drawer-icon" src="${pkg.icon}" alt="${esc(pkg.name)}">`;
+    } else {
+      mark.innerHTML = `<span class="kind-dot${pkg.kind === 'cask' ? ' cask' : ''}"></span>`;
+    }
+
+    const paths = [pkg.path, ...(pkg.extraPaths || [])].filter(Boolean);
+
+    const descText = pkg.desc
+      ? esc(pkg.desc)
+      : (pkg.kind === 'cask'
+        ? 'Homebrew 图形应用，官方未提供描述信息。'
+        : 'Homebrew 命令行包，官方未提供描述信息。');
+
+    const body = `
+      <div class="detail-section"><div class="detail-label">说明</div><div class="detail-desc">${descText}</div></div>
+
+      <div class="detail-section">
+        <div class="detail-label">安装路径</div>
+        ${paths.map((p) => `
+          <div class="path-box" style="margin-bottom:6px">
+            <div class="path-text">${esc(p)}</div>
+            <div class="path-actions">
+              <button class="mini-btn" data-reveal="${esc(p)}">显示</button>
+              <button class="mini-btn" data-copy="${esc(p)}">复制</button>
+            </div>
+          </div>`).join('')}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-label">信息</div>
+        <div class="kv-grid">
+          <div class="kv-item"><div class="kv-label">占用空间</div><div class="kv-value">${fmtBytes(pkg.size)}</div></div>
+          <div class="kv-item"><div class="kv-label">安装时间</div><div class="kv-value">${fmtDate(pkg.installedAt)}</div></div>
+          <div class="kv-item"><div class="kv-label">安装来源</div><div class="kv-value">${pkg.requested ? '主动安装' : '作为依赖安装'}</div></div>
+          <div class="kv-item"><div class="kv-label">卸载状态</div><div class="kv-value">${pkg.uninstallable ? '允许卸载' : '受保护'}</div></div>
+          <div class="kv-item"><div class="kv-label">统计口径</div><div class="kv-value">${sizeMethodLabel(pkg.sizeMethod)}</div></div>
+        </div>
+      </div>
+
+      ${pkg.homepage ? `<div class="detail-section"><div class="detail-label">项目主页</div><div class="detail-desc" style="word-break:break-all">${esc(pkg.homepage)}</div></div>` : ''}
+
+      <div class="detail-section">
+        <div class="detail-label">依赖的其他包（${(pkg.dependencies || []).length}）</div>
+        ${(pkg.dependencies || []).length
+          ? `<div class="dep-list">${pkg.dependencies.map((d) => `<span class="dep-chip">${esc(d)}</span>`).join('')}</div>`
+          : '<div class="dep-empty">无依赖</div>'}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-label">被以下包依赖（${(pkg.dependents || []).length}）</div>
+        ${(pkg.dependents || []).length
+          ? `<div class="dep-list">${pkg.dependents.map((d) => `<span class="dep-chip warn">${esc(d)}</span>`).join('')}</div>`
+          : '<div class="dep-empty">没有其他包依赖它</div>'}
+      </div>
+
+      ${pkg.caveats ? `<div class="detail-section"><div class="detail-label">注意事项</div><div class="detail-desc" style="white-space:pre-wrap">${esc(pkg.caveats)}</div></div>` : ''}
+    `;
+
+    $('.drawer-body').innerHTML = body;
+    $('.drawer-body').scrollTop = scrollTop;
+
+    const foot = $('#drawer-foot');
+    const canUpgrade = pkg.outdated && pkg.latestVersion && !pkg.pinned;
+    const upgradeBtn = canUpgrade
+      ? `<button class="btn primary grow" id="btn-upgrade" title="升级到 ${esc(pkg.latestVersion)}">升级到 ${esc(pkg.latestVersion)}</button>`
+      : '';
+
+    if (pkg.uninstallable) {
+      foot.innerHTML = `${upgradeBtn}<button class="btn ghost grow" id="btn-uninstall">卸载 ${esc(pkg.name)}</button>`;
+      const uninstallBtn = $('#btn-uninstall');
+      if (uninstallBtn) uninstallBtn.addEventListener('click', () => beginUninstall(pkg));
+    } else {
+      foot.innerHTML = `${upgradeBtn}<button class="btn ghost grow" disabled>${esc(pkg.protectionReason || '该包受保护')}</button>`;
+    }
+    const upgradeButton = $('#btn-upgrade');
+    if (upgradeButton) upgradeButton.addEventListener('click', () => beginUpgrade(pkg));
+
+    drawer.classList.remove('hidden');
+    $$('.pkg-row').forEach((row) => {
+      row.classList.toggle('active', row.dataset.id === pkg.id);
+    });
+  }
+
+  function closeDrawer() {
+    $('#drawer').classList.add('hidden');
+    state.current = null;
+    $$('.pkg-row').forEach((row) => row.classList.remove('active'));
+  }
+
+  /* ---------------- 弹层 ---------------- */
+
+  function showModal({ title, sub, body, actions, dismissible = true, wide = false }) {
+    const root = $('#modal-root');
+    root.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal${wide ? ' wide' : ''}">
+          <div class="modal-head">
+            <div class="modal-title">${esc(title)}</div>
+            ${sub ? `<div class="modal-sub">${esc(sub)}</div>` : ''}
+          </div>
+          <div class="modal-body">${body}</div>
+          <div class="modal-foot">${actions}</div>
+        </div>
+      </div>`;
+
+    if (dismissible) {
+      root.querySelector('.modal-backdrop').addEventListener('click', (e) => {
+        if (e.target === e.currentTarget) closeModal();
+      });
+    }
+    return root;
+  }
+
+  function closeModal() {
+    $('#modal-root').innerHTML = '';
+  }
+
+  /* ---------------- 卸载 ---------------- */
+
+  async function beginUninstall(pkg) {
+    if (state.busy) return;
+    setStatus('正在分析卸载影响…', 'busy');
+
+    let preview;
+    try {
+      preview = await call('previewUninstall', { name: pkg.name });
+    } catch (err) {
+      setStatus('分析失败', 'error');
+      toast(err.message);
+      return;
+    }
+
+    if (preview.blocked) {
+      setStatus('该包受保护', 'error');
+      showModal({
+        title: `无法卸载 ${preview.name}`,
+        sub: preview.reason,
+        body: `
+          <div class="notice warn">该软件包被其他已安装的包依赖，直接卸载会破坏它们。请先卸载依赖它的包，或改用其他方式处理。</div>
+          <div class="detail-label" style="margin-top:14px">依赖它的包（${preview.dependents.length}）</div>
+          <div class="dep-list">${preview.dependents.map((d) => `<span class="dep-chip warn">${esc(d)}</span>`).join('')}</div>`,
+        actions: '<button class="btn primary" id="modal-ok">知道了</button>',
+      });
+      $('#modal-ok').addEventListener('click', closeModal);
+      return;
+    }
+
+    setStatus('等待确认', 'ok');
+
+    const orphanBlock = preview.orphansAfter.length
+      ? `<div class="detail-label" style="margin-top:14px">卸载后可清理的孤立依赖（${preview.orphansAfter.length} 个，需再执行 autoremove）</div>
+         <div class="orphan-list">${preview.orphansAfter.slice(0, 24).map((d) => `<span class="dep-chip">${esc(d)}</span>`).join('')}</div>`
+      : '';
+
+    showModal({
+      title: `卸载 ${preview.name}`,
+      sub: preview.kind === 'cask' ? '图形应用' : '命令行包',
+      body: `
+        <div class="impact-row"><span class="label">软件本体占用</span><span class="value big">${fmtBytes(preview.size)}</span></div>
+        <div class="impact-row"><span class="label">连带可清理依赖</span><span class="value">${fmtBytes(preview.orphansSize)}${preview.orphansAfter.length ? ` · ${preview.orphansAfter.length} 个` : ''}</span></div>
+        <div class="impact-row"><span class="label">执行命令</span><span class="value mono">${esc(preview.command)}</span></div>
+        ${preview.requiresAdmin ? '<div class="notice warn" style="margin-top:12px">该应用包含 pkg 安装器，卸载时需要管理员授权，系统将弹出密码框。</div>' : ''}
+        ${orphanBlock}
+        ${(preview.skippedOrphans && preview.skippedOrphans.length)
+          ? `<div class="notice info" style="margin-top:12px">另有 ${preview.skippedOrphans.length} 个基础组件（${esc(preview.skippedOrphans.slice(0, 6).join('、'))}${preview.skippedOrphans.length > 6 ? ' 等' : ''}）会被保留，自动清理不会删除它们。</div>`
+          : ''}
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn danger" id="modal-confirm">确认卸载</button>`,
+    });
+
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executeUninstall(pkg));
+  }
+
+  async function executeUninstall(pkg) {
+    state.busy = true;
+    closeModal();
+    closeDrawer();
+
+    const logId = 'uninstall-log';
+    showModal({
+      title: `正在卸载 ${pkg.name}`,
+      sub: '以下为 brew 原始输出',
+      body: `<div class="log-view" id="log-view"><div class="log-line cmd">$ brew uninstall ${pkg.kind === 'cask' ? '--cask ' : ''}${esc(pkg.name)}</div></div>`,
+      actions: '<button class="btn ghost" id="modal-close-log" disabled>执行中…</button>',
+      dismissible: false,
+    });
+
+    const logView = $('#log-view');
+    const append = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = 'log-line' + (cls ? ` ${cls}` : '');
+      line.textContent = text;
+      logView.appendChild(line);
+      logView.scrollTop = logView.scrollHeight;
+    };
+
+    setStatus(`正在卸载 ${pkg.name}…`, 'busy');
+
+    try {
+      const result = await call('uninstall', { name: pkg.name, kind: pkg.kind }, (payload) => {
+        if (payload && payload.line) {
+          const isCmd = payload.line.startsWith('$ ');
+          const isErr = /error|Error|fail|Fail/.test(payload.line);
+          append(payload.line, isCmd ? 'cmd' : isErr ? 'err' : '');
+        }
+      });
+
+      if (result.code === 0) {
+        append('✓ 卸载完成', 'ok');
+        setStatus(`${pkg.name} 已卸载，正在刷新…`, 'ok');
+        $('#modal-close-log').disabled = false;
+        $('#modal-close-log').textContent = '完成';
+        $('#modal-close-log').addEventListener('click', closeModal);
+        setTimeout(async () => {
+          closeModal();
+          try { await scan({ animateRemove: true }); } catch (e) { toast(e.message); }
+        }, 450);
+      } else {
+        append(`✗ 卸载失败，退出码 ${result.code}`, 'err');
+        setStatus(`卸载失败（退出码 ${result.code}）`, 'error');
+        $('#modal-close-log').disabled = false;
+        $('#modal-close-log').textContent = '关闭';
+        $('#modal-close-log').addEventListener('click', closeModal);
+      }
+    } catch (err) {
+      append(`✗ ${err.message}`, 'err');
+      setStatus('卸载失败', 'error');
+      $('#modal-close-log').disabled = false;
+      $('#modal-close-log').textContent = '关闭';
+      $('#modal-close-log').addEventListener('click', closeModal);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /* ---------------- 批量卸载 ---------------- */
+
+  function beginBatchUninstall() {
+    if (state.busy) return;
+    const targets = state.packages.filter((p) => state.selected.has(p.id) && p.uninstallable);
+    if (!targets.length) {
+      toast('选中的项目都受依赖保护，无法卸载');
+      return;
+    }
+    const total = targets.reduce((sum, p) => sum + Math.max(0, p.size || 0), 0);
+    const protectedCount = state.selected.size - targets.length;
+
+    showModal({
+      title: `批量卸载 ${targets.length} 个软件包`,
+      sub: '将按顺序逐个执行，任一失败不影响其余',
+      body: `
+        <div class="impact-row"><span class="label">合计占用</span><span class="value big">${fmtBytes(total)}</span></div>
+        ${protectedCount > 0 ? `<div class="notice warn" style="margin-top:10px">另有 ${protectedCount} 个选中项受依赖保护，将被跳过。</div>` : ''}
+        <div class="detail-label" style="margin-top:14px">待卸载清单</div>
+        <div class="orphan-list">${targets.map((p) => `<span class="dep-chip">${esc(p.name)}</span>`).join('')}</div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn danger" id="modal-confirm">确认卸载</button>`,
+    });
+
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executeBatchUninstall(targets));
+  }
+
+  async function executeBatchUninstall(targets) {
+    state.busy = true;
+    closeModal();
+    closeDrawer();
+
+    showModal({
+      title: '正在批量卸载',
+      sub: `共 ${targets.length} 个软件包`,
+      body: '<div class="log-view" id="log-view"></div>',
+      actions: '<button class="btn ghost" id="modal-close-log" disabled>执行中…</button>',
+      dismissible: false,
+    });
+
+    const logView = $('#log-view');
+    const append = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = 'log-line' + (cls ? ` ${cls}` : '');
+      line.textContent = text;
+      logView.appendChild(line);
+      logView.scrollTop = logView.scrollHeight;
+    };
+
+    let ok = 0;
+    let failed = 0;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const pkg = targets[i];
+      setStatus(`正在卸载 ${pkg.name}（${i + 1}/${targets.length}）…`, 'busy');
+      append(`>>> [${i + 1}/${targets.length}] ${pkg.name}`, 'cmd');
+      try {
+        const result = await call('uninstall', { name: pkg.name, kind: pkg.kind }, (payload) => {
+          if (payload && payload.line) append(payload.line);
+        });
+        if (result.code === 0) {
+          ok += 1;
+          append(`✓ ${pkg.name} 已卸载`, 'ok');
+        } else {
+          failed += 1;
+          append(`✗ ${pkg.name} 失败（退出码 ${result.code}）`, 'err');
+        }
+      } catch (err) {
+        failed += 1;
+        append(`✗ ${pkg.name}：${err.message}`, 'err');
+      }
+    }
+
+    append('');
+    append(`完成：成功 ${ok} 个，失败 ${failed} 个`, failed ? 'err' : 'ok');
+    setStatus(`批量卸载完成：成功 ${ok}，失败 ${failed}`, failed ? 'error' : 'ok');
+
+    const btn = $('#modal-close-log');
+    btn.disabled = false;
+    btn.textContent = '完成';
+    btn.addEventListener('click', closeModal);
+
+    state.busy = false;
+    setTimeout(async () => {
+      closeModal();
+      try { await scan({ animateRemove: true }); } catch (e) { toast(e.message); }
+    }, 500);
+  }
+
+  /* ---------------- 升级 ---------------- */
+
+  async function beginUpgrade(pkg) {
+    if (state.busy) return;
+    setStatus('正在检查升级信息…', 'busy');
+
+    let preview;
+    try {
+      preview = await call('previewUpgrade', { name: pkg.name });
+    } catch (err) {
+      setStatus('检查失败', 'error');
+      toast(err.message);
+      return;
+    }
+
+    if (preview.blocked) {
+      setStatus(preview.reason, 'error');
+      toast(preview.reason);
+      return;
+    }
+
+    setStatus('等待确认', 'ok');
+
+    showModal({
+      title: `升级 ${preview.name}`,
+      sub: preview.kind === 'cask' ? '图形应用' : '命令行包',
+      body: `
+        <div class="impact-row"><span class="label">当前版本</span><span class="value">${esc(preview.currentVersion)}</span></div>
+        <div class="impact-row"><span class="label">升级到</span><span class="value big">${esc(preview.targetVersion)}</span></div>
+        <div class="impact-row"><span class="label">执行命令</span><span class="value mono">${esc(preview.command)}</span></div>
+        ${preview.requiresAdmin
+          ? '<div class="notice warn" style="margin-top:12px">该应用通过 pkg 安装，升级需要管理员授权，系统将弹出密码框；取消则不做任何修改。</div>'
+          : ''}
+        ${(preview.dependents && preview.dependents.length)
+          ? `<div class="notice warn" style="margin-top:10px">
+               该包被 ${preview.dependents.length} 个包依赖（${esc(preview.dependents.slice(0, 8).join('、'))}${preview.dependents.length > 8 ? ' 等' : ''}），
+               Homebrew 升级时会连带处理它们${(preview.outdatedDependents && preview.outdatedDependents.length)
+                 ? `，其中 ${preview.outdatedDependents.length} 个也有新版本，将一并升级`
+                 : ''}，并可能继续向上递归。实际下载量可能远大于本包，网络较慢时整个过程可能长达数十分钟。
+             </div>`
+          : ''}
+        ${preview.kind === 'cask'
+          ? '<div class="notice info" style="margin-top:10px">如应用正在运行，升级过程中 Homebrew 会先尝试退出它。</div>'
+          : ''}
+        <div class="notice info" style="margin-top:10px">执行期间请勿关闭窗口；强制退出后 brew 会在后台继续执行，可在终端用 pkill brew 停止。</div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn primary" id="modal-confirm">确认升级</button>`,
+    });
+
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executeUpgrade(preview));
+  }
+
+  async function executeUpgrade(preview) {
+    state.busy = true;
+    closeModal();
+    closeDrawer();
+
+    showModal({
+      title: `正在升级 ${preview.name}`,
+      sub: `${preview.currentVersion} → ${preview.targetVersion}`,
+      body: '<div class="log-view" id="log-view"></div>',
+      actions: `
+        <button class="btn primary" id="modal-retry" hidden>重试升级</button>
+        <button class="btn danger" id="modal-cancel-action">取消升级</button>
+        <button class="btn ghost" id="modal-close-log" disabled>执行中…</button>`,
+      dismissible: false,
+    });
+
+    const logView = $('#log-view');
+    const append = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = 'log-line' + (cls ? ` ${cls}` : '');
+      line.textContent = text;
+      logView.appendChild(line);
+      logView.scrollTop = logView.scrollHeight;
+    };
+
+    setStatus(`正在升级 ${preview.name}…`, 'busy');
+
+    const finishBtn = $('#modal-close-log');
+    const finish = (message, cls) => {
+      append(message, cls);
+      if (cancelBtn) cancelBtn.hidden = true;
+      finishBtn.disabled = false;
+      finishBtn.textContent = '完成';
+      finishBtn.addEventListener('click', closeModal);
+    };
+
+    // 失败/取消后的一键重试：重新走一遍完整升级流程
+    const retryBtn = $('#modal-retry');
+    const offerRetry = () => {
+      if (!retryBtn) return;
+      retryBtn.hidden = false;
+      retryBtn.addEventListener('click', () => executeUpgrade(preview));
+    };
+
+    // 取消：双击确认，终止进程；已下载部分保留供 brew 断点续传
+    const cancelBtn = $('#modal-cancel-action');
+    const ctx = { phase: 0 };
+    if (cancelBtn) {
+      cancelBtn.addEventListener('click', async () => {
+        if (ctx.phase === 0) {
+          ctx.phase = 1;
+          cancelBtn.textContent = '确认取消';
+          append('→ 再点一次确认取消：将终止任务；已下载部分保留，下次升级断点续传。若已进入安装阶段，建议稍后重跑一次升级收尾', 'cmd');
+          return;
+        }
+        if (ctx.phase === 1) {
+          ctx.phase = 2;
+          cancelBtn.disabled = true;
+          append('正在终止进程…', 'cmd');
+          try { await call('cancelAction'); } catch (e) { append(`✗ 取消失败：${e.message}`, 'err'); }
+        }
+      });
+    }
+
+    try {
+      const result = await call('upgrade', { name: preview.name, kind: preview.kind }, (payload) => {
+        if (payload && payload.line) {
+          const isCmd = payload.line.startsWith('$ ');
+          const isErr = /error|Error|fail|Fail|Warning:.*deprecated/i.test(payload.line);
+          append(payload.line, isCmd ? 'cmd' : isErr ? 'err' : '');
+        }
+      });
+
+      if (ctx.phase === 2) {
+        append(`■ 已取消（退出码 ${result.code}）`, 'cmd');
+        append('可在上方日志确认中断位置；已下载部分保留断点，重试时从断点继续', 'cmd');
+        setStatus(`${preview.name} 升级已取消`, 'ok');
+        if (cancelBtn) cancelBtn.hidden = true;
+        finishBtn.disabled = false;
+        finishBtn.textContent = '关闭';
+        finishBtn.addEventListener('click', closeModal);
+        offerRetry();
+      } else if (result.code === 0) {
+        append(`✓ 升级完成，${preview.name} 当前版本 ${preview.targetVersion}`, 'ok');
+        setStatus(`${preview.name} 已升级到 ${preview.targetVersion}，正在刷新…`, 'ok');
+        finish(`✓ 升级完成`, 'ok');
+        setTimeout(async () => {
+          closeModal();
+          try { await scan(); } catch (e) { toast(e.message); }
+        }, 500);
+      } else {
+        append(`✗ 升级失败，退出码 ${result.code}，请检查上方日志`, 'err');
+        setStatus(`升级失败（退出码 ${result.code}）`, 'error');
+        finish('✗ 升级失败', 'err');
+        finishBtn.textContent = '关闭';
+        offerRetry();
+      }
+    } catch (err) {
+      append(`✗ ${err.message}`, 'err');
+      setStatus('升级失败', 'error');
+      finish('✗ 出现错误', 'err');
+      finishBtn.textContent = '关闭';
+      offerRetry();
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /* ---------------- Python 包 ---------------- */
+
+  function pipKindLabel(kind) {
+    switch (kind) {
+      case 'conda-base': return 'conda base';
+      case 'conda-env': return 'conda env';
+      case 'brew': return 'brew';
+      case 'system': return '系统';
+      default: return kind;
+    }
+  }
+
+  function shortEnvPath(path) {
+    if (/^\/Users\/[^/]+\//.test(path)) return path.replace(/^\/Users\/[^/]+/, '~');
+    return path;
+  }
+
+  async function loadPipEnvironments() {
+    const box = $('#pip-envs');
+    const isInitial = !state.pip.envs.length;
+    setListLoading(box, true, isInitial ? '正在扫描 Python 环境…' : '正在刷新环境…');
+    try {
+      const envs = await call('pipEnvironments');
+      state.pip.envs = envs || [];
+      state.pip.loaded = true;
+      renderPipEnvs();
+      if (state.pip.envs.length && !state.pip.current) {
+        selectPipEnv(state.pip.envs[0].id);
+      }
+    } catch (err) {
+      if (!state.pip.envs.length) {
+        box.innerHTML = `<div class="pip-loading">${esc(err.message)}</div>`;
+      } else {
+        toast(err.message);
+      }
+    } finally {
+      setListLoading(box, false);
+    }
+  }
+
+  function renderPipEnvs() {
+    const box = $('#pip-envs');
+    patchKeyedRows(box, state.pip.envs, {
+      getKey: (e) => e.id,
+      getSig: (e) => `${e.name}|${e.kind}|${state.pip.current && state.pip.current.id === e.id ? 1 : 0}`,
+      buildRowHtml: (e) => `
+        <div class="pip-env-item${state.pip.current && state.pip.current.id === e.id ? ' active' : ''}" data-id="${esc(e.id)}">
+          <span class="pip-env-kind ${e.kind}">${pipKindLabel(e.kind)}</span>
+          <div class="pip-env-name">${esc(e.name)}</div>
+          <div class="pip-env-dir mono" title="${esc(e.id)}">${esc(shortEnvPath(e.id))}</div>
+        </div>`,
+    });
+  }
+
+  async function selectPipEnv(envId) {
+    const env = state.pip.envs.find((e) => e.id === envId);
+    if (!env) return;
+    const changed = !state.pip.current || state.pip.current.id !== env.id;
+    state.pip.current = env;
+    renderPipEnvs();
+    $('#pip-env-title').textContent = env.name;
+    $('#pip-env-path').textContent = env.id;
+    $('#pip-check').disabled = false;
+    await loadPipPackages({ switchEnv: changed });
+  }
+
+  async function loadPipPackages(opts = {}) {
+    const { switchEnv = false, animateRemove = false } = opts;
+    const env = state.pip.current;
+    if (!env) return;
+    const body = $('#pip-table-body');
+    if (switchEnv) {
+      body.innerHTML = '';
+    }
+    setListLoading(body, true, switchEnv || !state.pip.packages.length ? '正在读取 pip 包…' : '正在刷新包列表…');
+    try {
+      const prevOutdated = new Map(
+        switchEnv ? [] : state.pip.packages.filter((p) => p.outdated).map((p) => [p.name.toLowerCase(), p])
+      );
+      const data = await call('pipPackages', { id: env.id });
+      const next = data.packages || [];
+      for (const p of next) {
+        const prev = prevOutdated.get(p.name.toLowerCase());
+        if (prev && prev.version === p.version) {
+          p.outdated = prev.outdated;
+          p.latestVersion = prev.latestVersion;
+        }
+      }
+      state.pip.packages = next;
+      renderPipTable({ animateRemove });
+    } catch (err) {
+      if (!state.pip.packages.length) {
+        body.innerHTML = `<div class="pip-loading">${esc(err.message)}</div>`;
+      } else {
+        toast(err.message);
+      }
+    } finally {
+      setListLoading(body, false);
+    }
+  }
+
+  function renderPipTable(opts = {}) {
+    const list = state.pip.packages;
+    const body = $('#pip-table-body');
+
+    const srcLabel = (pkg) => {
+      if (pkg.installer === 'pip') return '<span class="badge green">用户安装</span>';
+      if (pkg.installer === 'conda' || pkg.installer === 'condapip') return '<span class="badge gray">conda</span>';
+      if (pkg.installer === 'brew') return '<span class="badge blue">brew 依赖</span>';
+      return '<span class="badge gray">未知</span>';
+    };
+
+    patchKeyedRows(body, list, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: '该环境没有 pip 包（或未安装 pip）',
+      getKey: (pkg) => pkg.id || pkg.name,
+      getSig: (pkg) => `${pkg.version}|${pkg.size}|${pkg.installer}|${pkg.uninstallable ? 1 : 0}|${pkg.outdated ? 1 : 0}|${pkg.latestVersion || ''}`,
+      buildRowHtml: (pkg) => {
+        const isPip = pkg.installer === 'pip';
+        const upgradeBtn = (isPip && pkg.uninstallable && pkg.outdated && pkg.latestVersion)
+          ? `<button class="pip-op-btn" data-pip-upgrade="${esc(pkg.name)}" title="升级到 ${esc(pkg.latestVersion)}">升级</button>`
+          : '';
+        const uninstallBtn = pkg.uninstallable
+          ? `<button class="pip-op-btn danger" data-pip-uninstall="${esc(pkg.name)}">卸载</button>`
+          : '';
+        const status = pkg.uninstallable
+          ? (pkg.outdated ? '<span class="badge orange"><span class="dot"></span>可升级</span>' : '<span class="badge green"><span class="dot"></span>可管理</span>')
+          : `<span class="badge gray" title="${esc(pkg.protectionReason)}">受保护</span>`;
+
+        return `
+          <div class="pip-row" data-id="${esc(pkg.id)}">
+            <div class="pip-name" title="${esc(pkg.name)}">${esc(pkg.name)}</div>
+            <div class="pip-ver">${esc(pkg.version)}</div>
+            <div class="pip-size">${pkg.size > 0 ? fmtBytes(pkg.size) : '—'}</div>
+            <div class="pip-src">${srcLabel(pkg)}</div>
+            <div class="pip-status">${status}</div>
+            <div class="pip-ops">${upgradeBtn}${uninstallBtn}</div>
+          </div>`;
+      },
+    });
+  }
+
+  async function checkPipOutdated() {
+    const env = state.pip.current;
+    if (!env || state.pip.checking) return;
+    state.pip.checking = true;
+    const btn = $('#pip-check');
+    const body = $('#pip-table-body');
+    btn.disabled = true;
+    btn.textContent = '检查中…（查询 PyPI）';
+    setListLoading(body, true, '正在查询 PyPI 检查可更新包…');
+    setStatus('正在查询 PyPI 检查可更新包…', 'busy');
+    try {
+      const outdated = await call('pipCheckOutdated', { id: env.id });
+      const map = {};
+      for (const item of outdated || []) map[item.name.toLowerCase()] = item;
+      for (const pkg of state.pip.packages) {
+        const hit = map[pkg.name.toLowerCase()];
+        if (hit) {
+          pkg.outdated = true;
+          pkg.latestVersion = hit.latestVersion;
+        }
+      }
+      renderPipTable();
+      const count = outdated ? outdated.length : 0;
+      setStatus(count ? `发现 ${count} 个可更新包` : '所有包均为最新', 'ok');
+    } catch (err) {
+      setStatus('检查更新失败', 'error');
+      toast(err.message);
+    } finally {
+      setListLoading(body, false);
+      state.pip.checking = false;
+      btn.disabled = false;
+      btn.textContent = '检查更新';
+    }
+  }
+
+  async function beginPipUninstall(name) {
+    const env = state.pip.current;
+    const pkg = state.pip.packages.find((p) => p.name === name);
+    if (!env || !pkg || state.busy) return;
+
+    showModal({
+      title: `卸载 ${pkg.name}`,
+      sub: `环境：${env.name}`,
+      body: `
+        <div class="impact-row"><span class="label">当前版本</span><span class="value">${esc(pkg.version)}</span></div>
+        <div class="impact-row"><span class="label">占用</span><span class="value">${pkg.size > 0 ? fmtBytes(pkg.size) : '—'}</span></div>
+        <div class="impact-row"><span class="label">执行命令</span><span class="value mono">${esc(env.pythonPath)} -m pip uninstall -y ${esc(pkg.name)}</span></div>
+        <div class="notice info" style="margin-top:10px">仅卸载该环境的这一个包；依赖它的脚本会失效，请确认没有程序正在使用。</div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn danger" id="modal-confirm">确认卸载</button>`,
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executePipAction('uninstall', pkg));
+  }
+
+  async function beginPipUpgrade(name) {
+    const env = state.pip.current;
+    const pkg = state.pip.packages.find((p) => p.name === name);
+    if (!env || !pkg || state.busy) return;
+
+    showModal({
+      title: `升级 ${pkg.name}`,
+      sub: `环境：${env.name}`,
+      body: `
+        <div class="impact-row"><span class="label">当前版本</span><span class="value">${esc(pkg.version)}</span></div>
+        <div class="impact-row"><span class="label">升级到</span><span class="value big">${esc(pkg.latestVersion)}</span></div>
+        <div class="impact-row"><span class="label">执行命令</span><span class="value mono">${esc(env.pythonPath)} -m pip install -U ${esc(pkg.name)}</span></div>
+        <div class="notice info" style="margin-top:10px">升级从 PyPI 下载新版本，网络较慢时可能需要几分钟。</div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn primary" id="modal-confirm">确认升级</button>`,
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executePipAction('upgrade', pkg));
+  }
+
+  async function executePipAction(action, pkg) {
+    state.busy = true;
+    closeModal();
+    const env = state.pip.current;
+
+    const isUpgrade = action === 'upgrade';
+    showModal({
+      title: `${isUpgrade ? '正在升级' : '正在卸载'} ${pkg.name}`,
+      sub: `环境：${env.name}`,
+      body: '<div class="log-view" id="log-view"></div>',
+      actions: `
+        <button class="btn primary" id="modal-retry" hidden>${isUpgrade ? '重试升级' : '重试卸载'}</button>
+        <button class="btn danger" id="modal-cancel-action" hidden>取消升级</button>
+        <button class="btn ghost" id="modal-close-log" disabled>执行中…</button>`,
+      dismissible: false,
+    });
+
+    const logView = $('#log-view');
+    const append = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = 'log-line' + (cls ? ` ${cls}` : '');
+      line.textContent = text;
+      logView.appendChild(line);
+      logView.scrollTop = logView.scrollHeight;
+    };
+
+    const finishBtn = $('#modal-close-log');
+
+    // 失败/取消后的一键重试；卸载任务的取消按钮默认隐藏，仅升级执行中显示
+    const retryBtn = $('#modal-retry');
+    const offerRetry = () => {
+      if (!retryBtn) return;
+      retryBtn.hidden = false;
+      retryBtn.addEventListener('click', () => executePipAction(action, pkg));
+    };
+
+    const cancelBtn = $('#modal-cancel-action');
+    if (cancelBtn && isUpgrade) cancelBtn.hidden = false;
+    const ctx = { phase: 0 };
+    if (cancelBtn && isUpgrade) {
+      cancelBtn.addEventListener('click', async () => {
+        if (ctx.phase === 0) {
+          ctx.phase = 1;
+          cancelBtn.textContent = '确认取消';
+          append('→ 再点一次确认取消：将终止当前 pip 任务', 'cmd');
+          return;
+        }
+        if (ctx.phase === 1) {
+          ctx.phase = 2;
+          cancelBtn.disabled = true;
+          append('正在终止进程…', 'cmd');
+          try { await call('cancelAction'); } catch (e) { append(`✗ 取消失败：${e.message}`, 'err'); }
+        }
+      });
+    }
+
+    try {
+      const result = await call(isUpgrade ? 'pipUpgrade' : 'pipUninstall', {
+        id: env.id,
+        name: pkg.name,
+      }, (payload) => {
+        if (payload && payload.line) {
+          append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
+        }
+      });
+
+      if (ctx.phase === 2) {
+        append(`■ 已取消（退出码 ${result.code}）`, 'cmd');
+        setStatus(`${pkg.name} 操作已取消`, 'ok');
+        if (cancelBtn) cancelBtn.hidden = true;
+        finishBtn.disabled = false;
+        finishBtn.textContent = '关闭';
+        finishBtn.addEventListener('click', closeModal);
+        offerRetry();
+      } else if (result.code === 0) {
+        append(isUpgrade ? '✓ 升级完成' : '✓ 卸载完成', 'ok');
+        setStatus(isUpgrade ? `${pkg.name} 已升级` : `${pkg.name} 已卸载`, 'ok');
+        if (cancelBtn) cancelBtn.hidden = true;
+        finishBtn.disabled = false;
+        finishBtn.textContent = '完成';
+        finishBtn.addEventListener('click', closeModal);
+        setTimeout(async () => {
+          closeModal();
+          await loadPipPackages({ animateRemove: !isUpgrade });
+        }, 420);
+      } else {
+        append(`✗ 失败，退出码 ${result.code}`, 'err');
+        setStatus('操作失败', 'error');
+        if (cancelBtn) cancelBtn.hidden = true;
+        finishBtn.disabled = false;
+        finishBtn.textContent = '关闭';
+        finishBtn.addEventListener('click', closeModal);
+        offerRetry();
+      }
+    } catch (err) {
+      append(`✗ ${err.message}`, 'err');
+      setStatus('操作失败', 'error');
+      if (cancelBtn) cancelBtn.hidden = true;
+      finishBtn.disabled = false;
+      finishBtn.textContent = '关闭';
+      finishBtn.addEventListener('click', closeModal);
+      offerRetry();
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /* ---------------- 桌面应用 ---------------- */
+
+  function appSourceBadge(source) {
+    if (source === 'appstore') return '<span class="badge cask">App Store</span>';
+    if (source === 'sparkle') return '<span class="badge leaf">Sparkle</span>';
+    return '<span class="badge dep">独立安装</span>';
+  }
+
+  async function loadDesktopApps(opts = {}) {
+    const { force = false, animateRemove = false, label } = opts;
+    const body = $('#apps-table-body');
+    const isInitial = !state.apps.loaded;
+    setListLoading(body, true, label || (isInitial ? '正在扫描桌面应用…' : '正在刷新应用列表…'));
+    try {
+      const data = await call('desktopAppsScan', { force });
+      state.apps.list = data.apps || [];
+      state.apps.hasMas = !!data.hasMas;
+      state.apps.loaded = true;
+      renderDesktopApps({ animateRemove });
+
+      const needSizeCount = state.apps.list.filter((a) => a.size == null || a.size < 0).length;
+      if (needSizeCount > 0 || force) {
+        setStatus(`正在统计桌面应用占用…`, 'busy');
+        const sizeRes = await call('desktopAppsSizes', { force }, (payload) => {
+          if (payload && payload.done) {
+            setStatus(`正在统计桌面应用占用 ${payload.done}/${payload.total}…`, 'busy');
+          }
+        });
+        if (sizeRes && sizeRes.sizes) {
+          for (const app of state.apps.list) {
+            if (sizeRes.sizes[app.id] != null) app.size = sizeRes.sizes[app.id];
+          }
+        }
+        renderDesktopApps();
+      }
+      setStatus(`桌面应用已就绪（共 ${state.apps.list.length} 个）`, 'ok');
+    } catch (err) {
+      if (!state.apps.list.length) {
+        body.innerHTML = `<div class="pip-loading">读取失败：${esc(err.message)}</div>`;
+      } else {
+        toast(`刷新失败：${esc(err.message)}`);
+      }
+    } finally {
+      setListLoading(body, false);
+    }
+  }
+
+  function renderDesktopApps(opts = {}) {
+    const body = $('#apps-table-body');
+    const q = (state.query || '').trim().toLowerCase();
+    const list = state.apps.list.filter((app) => {
+      if (!q) return true;
+      return app.name.toLowerCase().includes(q)
+        || (app.displayName || '').toLowerCase().includes(q)
+        || (app.bundleId || '').toLowerCase().includes(q)
+        || app.path.toLowerCase().includes(q);
+    });
+
+    const sub = $('#apps-sub');
+    if (sub) {
+      const outdatedCount = state.apps.list.filter((a) => a.outdated).length;
+      sub.textContent = `共 ${state.apps.list.length} 个非 Homebrew 桌面应用`
+        + (outdatedCount > 0 ? ` · ${outdatedCount} 个可更新` : '')
+        + (state.apps.hasMas ? ' · 已就绪 mas CLI' : '');
+    }
+
+    patchKeyedRows(body, list, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: '没有匹配的桌面应用',
+      getKey: (app) => app.id,
+      getSig: (app) => `${app.version}|${app.buildVersion}|${app.size}|${app.source}|${app.outdated ? 1 : 0}|${app.latestVersion || ''}|${app.isRunning ? 1 : 0}|${app.uninstallable ? 1 : 0}|${app.hasNativeUninstaller ? 1 : 0}|${app.icon ? app.icon.length : 0}`,
+      buildRowHtml: (app) => {
+        const iconHtml = app.icon
+          ? `<img class="apps-icon" src="${app.icon}" alt="">`
+          : `<div class="apps-icon-fallback">${esc((app.name || '?').slice(0, 1).toUpperCase())}</div>`;
+
+        const baseSub = (app.displayName && app.displayName !== app.name)
+          ? `${app.displayName} · ${app.bundleId || app.path}`
+          : (app.bundleId || app.path);
+        const subText = app.hasNativeUninstaller ? `${baseSub} · 含官方卸载器` : baseSub;
+
+        const verHtml = app.outdated && app.latestVersion
+          ? `${esc(app.version || '—')} <span class="ver-next">→ ${esc(app.latestVersion)}</span>`
+          : esc(app.version || '—');
+
+        let statusHtml = '<span class="badge ok">已安装</span>';
+        if (!app.uninstallable) {
+          statusHtml = `<span class="badge protected" title="${esc(app.protectionReason)}">受保护</span>`;
+        } else if (app.outdated) {
+          statusHtml = '<span class="badge outdated">可更新</span>';
+        } else if (app.isRunning) {
+          statusHtml = '<span class="badge leaf">运行中</span>';
+        }
+
+        const canUpdate = app.outdated || (app.source === 'appstore' && !!app.appStoreId);
+        const updateBtnLabel = app.outdated ? '更新' : (app.source === 'appstore' ? 'App Store' : '更新');
+
+        return `
+          <div class="apps-row">
+            <div class="apps-app-cell">
+              ${iconHtml}
+              <div class="apps-name-wrap">
+                <div class="apps-name" title="${esc(app.path)}">${esc(app.name)}</div>
+                <div class="apps-meta" title="${esc(subText)}">${esc(subText)}</div>
+              </div>
+            </div>
+            <div class="apps-ver">${verHtml}</div>
+            <div class="apps-size">${app.size >= 0 ? fmtBytes(app.size) : '统计中'}</div>
+            <div>${appSourceBadge(app.source)}</div>
+            <div>${statusHtml}</div>
+            <div class="apps-ops">
+              ${canUpdate ? `<button class="pip-op-btn" data-app-upgrade="${esc(app.id)}">${updateBtnLabel}</button>` : ''}
+              <button class="pip-op-btn" data-app-reveal="${esc(app.path)}" title="在访达中显示">定位</button>
+              <button class="pip-op-btn danger" data-app-uninstall="${esc(app.id)}" ${app.uninstallable ? '' : 'disabled'}>卸载</button>
+            </div>
+          </div>
+        `;
+      },
+    });
+  }
+
+  async function checkDesktopAppsOutdated() {
+    if (!state.apps.loaded || state.apps.checking) return;
+    state.apps.checking = true;
+    const btn = $('#apps-check');
+    const body = $('#apps-table-body');
+    btn.disabled = true;
+    btn.textContent = '检查中…';
+    setListLoading(body, true, '正在检查应用更新…');
+    setStatus('正在检查桌面应用更新（App Store / Sparkle）…', 'busy');
+    try {
+      const data = await call('desktopAppsCheckOutdated');
+      const updates = data.updates || [];
+      const byId = new Map(updates.map((u) => [u.id, u]));
+      let count = 0;
+      for (const app of state.apps.list) {
+        const u = byId.get(app.id);
+        if (u) {
+          app.outdated = !!u.outdated;
+          app.latestVersion = u.latestVersion || '';
+          app.updateDownloadURL = u.updateDownloadURL || '';
+          if (app.outdated) count += 1;
+        }
+      }
+      renderDesktopApps();
+      toast(count > 0 ? `发现 ${count} 个应用有新版本` : '可检测的应用均已是最新版本');
+      setStatus(count > 0 ? `发现 ${count} 个可更新桌面应用` : '桌面应用检查完成', 'ok');
+    } catch (err) {
+      toast(`检查更新失败：${err.message}`);
+      setStatus('检查更新失败', 'error');
+    } finally {
+      setListLoading(body, false);
+      state.apps.checking = false;
+      btn.disabled = false;
+      btn.textContent = '检查更新';
+    }
+  }
+
+  function artifactCategoryBadge(cat) {
+    if (cat === 'config') return '<span class="apps-cat-pill cfg">配置目录</span>';
+    if (cat === 'system') return '<span class="apps-cat-pill sys">系统服务</span>';
+    return '<span class="apps-cat-pill cache">本地缓存</span>';
+  }
+
+  function permStatusBadge(status) {
+    if (status === 'granted') return '<span class="apps-cat-pill granted">已勾选允许</span>';
+    if (status === 'denied') return '<span class="apps-cat-pill denied">已设拒绝</span>';
+    return '<span class="apps-cat-pill perm">系统权限</span>';
+  }
+
+  async function beginDesktopAppUninstall(appId) {
+    const app = state.apps.list.find((a) => a.id === appId);
+    if (!app || state.busy) return;
+
+    let preview;
+    try {
+      setStatus(`正在扫描 ${app.name} 关联文件夹与系统权限…`, 'busy');
+      preview = await call('desktopAppPreviewUninstall', { id: appId });
+      setStatus('就绪', 'ok');
+    } catch (err) {
+      setStatus('预览失败', 'error');
+      toast(err.message);
+      return;
+    }
+
+    if (preview.blocked) {
+      toast(preview.reason || '该应用受保护，无法卸载');
+      return;
+    }
+
+    const native = preview.nativeUninstaller;
+    const net = preview.networkInfo || {};
+    const allItems = [
+      ...(preview.configItems || []),
+      ...(preview.cacheItems || []),
+      ...(preview.systemItems || []),
+    ];
+    const perms = preview.permissions || [];
+
+    let nativeHtml = '';
+    if (native && native.kind === 'app') {
+      nativeHtml = `
+        <div class="notice info" style="margin-top:10px">
+          检测到 <b>${esc(native.label)}</b>：<span class="mono">${esc(native.path)}</span><br>
+          建议点击下方「启动原厂卸载器」执行官方卸载，或勾选下方目录直接由本工具深度移除。
+        </div>`;
+    } else if (native && native.kind === 'script') {
+      nativeHtml = `
+        <label class="apps-check-row">
+          <input type="checkbox" id="app-opt-native">
+          <span>同时执行 <b>${esc(native.label)}</b>（默认关闭，建议先核对脚本内容再按需勾选）</span>
+          <button type="button" class="pip-op-btn apps-mini-reveal" data-modal-reveal="${esc(native.path)}" style="margin-left:auto">查看脚本</button>
+        </label>`;
+    }
+
+    let netHtml = '';
+    if (net.hasSystemExtension) {
+      netHtml += `<div class="notice info" style="margin-top:8px">包含 macOS 系统扩展 (SystemExtension)，将通过系统标准回收接口移除以触发扩展自动注销。</div>`;
+    }
+    if ((net.vpnServices && net.vpnServices.length) || net.localProxyActive) {
+      const descParts = [];
+      if (net.vpnServices && net.vpnServices.length) descParts.push(`断开并移除 VPN 配置（${net.vpnServices.join('、')}）`);
+      if (net.localProxyActive) descParts.push(`关闭指向 ${net.localProxyDetail} 的系统代理开关（防止卸载后断网）`);
+      netHtml += `
+        <label class="apps-check-row">
+          <input type="checkbox" id="app-opt-network" checked>
+          <span>${esc(descParts.join('；'))}</span>
+        </label>`;
+    }
+
+    const foldersSectionHtml = `
+      <div class="apps-section">
+        <div class="apps-section-head">
+          <div class="apps-section-title" id="apps-folder-summary">关联文件夹与配置目录</div>
+          ${allItems.length ? `
+            <div class="apps-quick-btns">
+              <button type="button" class="apps-link-btn" data-folder-sel="all">全选</button>
+              <button type="button" class="apps-link-btn" data-folder-sel="cache">仅选缓存(保留配置)</button>
+              <button type="button" class="apps-link-btn" data-folder-sel="none">全不选</button>
+            </div>` : ''}
+        </div>
+        ${allItems.length ? `
+          <div class="apps-checklist" id="apps-folder-list">
+            ${allItems.map((it) => `
+              <label class="apps-check-item">
+                <input type="checkbox" class="app-folder-check" data-path="${esc(it.path)}" data-cat="${esc(it.category)}" data-size="${it.size || 0}" checked>
+                <div class="apps-item-main">
+                  <div class="apps-item-top">
+                    ${artifactCategoryBadge(it.category)}
+                    <span class="apps-item-label">${esc(it.label)}</span>
+                    <span class="apps-item-size">${it.size > 0 ? fmtBytes(it.size) : ''}</span>
+                  </div>
+                  <div class="apps-item-path mono" title="${esc(it.path)}">${esc(it.path)}</div>
+                </div>
+                ${it.kind !== 'pkg-receipt' ? `<button type="button" class="pip-op-btn apps-mini-reveal" data-modal-reveal="${esc(it.path)}" title="在访达中查看该目录">查看</button>` : ''}
+              </label>
+            `).join('')}
+          </div>
+        ` : '<div class="apps-empty-box">该应用尚未在本地（如用户主目录或 ~/Library）生成配置或缓存文件夹。</div>'}
+      </div>
+    `;
+
+    const permsSectionHtml = `
+      <div class="apps-section">
+        <div class="apps-section-head">
+          <div class="apps-section-title" id="apps-perm-summary">关联系统权限与隐私授权信息</div>
+          ${perms.length ? `
+            <div class="apps-quick-btns">
+              <button type="button" class="apps-link-btn" data-perm-sel="all">全选</button>
+              <button type="button" class="apps-link-btn" data-perm-sel="none">全不选</button>
+            </div>` : ''}
+        </div>
+        ${perms.length ? `
+          <div class="apps-checklist" id="apps-perm-list">
+            ${perms.map((p) => `
+              <label class="apps-check-item">
+                <input type="checkbox" class="app-perm-check" data-perm-id="${esc(p.id)}" checked>
+                <div class="apps-item-main">
+                  <div class="apps-item-top">
+                    ${permStatusBadge(p.status)}
+                    <span class="apps-item-label">${esc(p.label)}</span>
+                    <span class="apps-item-svc mono">${esc(p.service)}</span>
+                  </div>
+                  <div class="apps-item-path" title="${esc(p.detail)}">${esc(p.detail)}</div>
+                </div>
+              </label>
+            `).join('')}
+          </div>
+        ` : '<div class="apps-empty-box">未检测到注册的系统权限记录。</div>'}
+      </div>
+    `;
+
+    showModal({
+      title: `卸载 ${app.name}`,
+      sub: `${app.path}${app.bundleId ? ` · ${app.bundleId}` : ''}`,
+      wide: true,
+      body: `
+        <div class="impact-row"><span class="label">版本</span><span class="value">${esc(app.version || '—')}</span></div>
+        <div class="impact-row"><span class="label">应用本体占用</span><span class="value">${app.size >= 0 ? fmtBytes(app.size) : '—'}</span></div>
+        <div class="impact-row apps-mode-row">
+          <span class="label">删除方式</span>
+          <div class="apps-mode-switch" id="apps-delete-mode">
+            <label class="apps-mode-opt active">
+              <input type="radio" name="app-delete-mode" value="trash" checked>
+              <span>移至废纸篓（推荐）</span>
+            </label>
+            <label class="apps-mode-opt">
+              <input type="radio" name="app-delete-mode" value="permanent">
+              <span>永久删除</span>
+            </label>
+          </div>
+        </div>
+        <div class="notice warn" id="apps-permanent-warn" style="margin-top:8px" hidden>永久删除将直接从磁盘抹除应用本体及所勾选的文件夹，不经过废纸篓且无法恢复。</div>
+        ${preview.isRunning ? '<div class="notice warn" style="margin-top:8px">该应用（或附属插件进程）正在运行，卸载前将先自动退出。</div>' : ''}
+        ${preview.requiresAdmin ? '<div class="notice info" style="margin-top:8px">涉及管理员权限项，所有提权步骤已合并，仅需一次系统密码或触控 ID 授权。</div>' : ''}
+        ${nativeHtml}
+        ${netHtml}
+        ${foldersSectionHtml}
+        ${permsSectionHtml}
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        ${native && native.kind === 'app' ? '<button class="btn ghost" id="modal-open-native">启动原厂卸载器</button>' : ''}
+        <button class="btn danger" id="modal-confirm">移至废纸篓并清理勾选</button>`,
+    });
+
+    const syncDeleteModeUI = () => {
+      const mode = document.querySelector('input[name="app-delete-mode"]:checked')?.value || 'trash';
+      $$('#apps-delete-mode .apps-mode-opt').forEach((lbl) => {
+        const input = lbl.querySelector('input');
+        lbl.classList.toggle('active', !!(input && input.checked));
+      });
+      const warnEl = $('#apps-permanent-warn');
+      if (warnEl) warnEl.hidden = (mode !== 'permanent');
+      const confirmBtn = $('#modal-confirm');
+      if (confirmBtn) {
+        confirmBtn.textContent = mode === 'permanent' ? '永久删除并清理勾选' : '移至废纸篓并清理勾选';
+      }
+    };
+
+    const updateSummaries = () => {
+      const folderChecks = $$('.app-folder-check');
+      if (folderChecks.length) {
+        const picked = folderChecks.filter((c) => c.checked);
+        const bytes = picked.reduce((acc, c) => acc + Number(c.dataset.size || 0), 0);
+        $('#apps-folder-summary').textContent = `关联文件夹与配置目录（已勾选 ${picked.length} / ${folderChecks.length} 项${bytes > 0 ? `，共 ${fmtBytes(bytes)}` : ''}）`;
+      }
+      const permChecks = $$('.app-perm-check');
+      if (permChecks.length) {
+        const picked = permChecks.filter((c) => c.checked);
+        $('#apps-perm-summary').textContent = `关联系统权限与隐私授权信息（已勾选清除 ${picked.length} / ${permChecks.length} 项）`;
+      }
+    };
+    updateSummaries();
+
+    $('#modal-root').addEventListener('change', (e) => {
+      if (e.target.matches('.app-folder-check, .app-perm-check')) {
+        updateSummaries();
+      } else if (e.target.name === 'app-delete-mode') {
+        syncDeleteModeUI();
+      }
+    });
+
+    $$('[data-folder-sel]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.folderSel;
+        $$('.app-folder-check').forEach((c) => {
+          if (mode === 'all') c.checked = true;
+          else if (mode === 'none') c.checked = false;
+          else if (mode === 'cache') c.checked = (c.dataset.cat === 'cache');
+        });
+        updateSummaries();
+      });
+    });
+
+    $$('[data-perm-sel]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const check = btn.dataset.permSel === 'all';
+        $$('.app-perm-check').forEach((c) => { c.checked = check; });
+        updateSummaries();
+      });
+    });
+
+    $$('[data-modal-reveal]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        call('reveal', { path: btn.dataset.modalReveal });
+      });
+    });
+
+    $('#modal-cancel').addEventListener('click', closeModal);
+    const openNativeBtn = $('#modal-open-native');
+    if (openNativeBtn) {
+      openNativeBtn.addEventListener('click', async () => {
+        try {
+          await call('desktopAppOpenUninstaller', { id: app.id });
+          closeModal();
+          toast('已启动官方卸载程序，完成后可点击右上角刷新列表');
+        } catch (e) {
+          toast(e.message);
+        }
+      });
+    }
+    $('#modal-confirm').addEventListener('click', () => {
+      const deleteMode = document.querySelector('input[name="app-delete-mode"]:checked')?.value || 'trash';
+      const selectedPaths = $$('.app-folder-check').filter((c) => c.checked).map((c) => c.dataset.path);
+      const selectedPermissions = $$('.app-perm-check').filter((c) => c.checked).map((c) => c.dataset.permId);
+      executeDesktopAppAction('uninstall', app, {
+        deleteMode,
+        runNativeScript: $('#app-opt-native') ? !!$('#app-opt-native').checked : false,
+        resetNetwork: $('#app-opt-network') ? !!$('#app-opt-network').checked : false,
+        selectedPaths,
+        selectedPermissions,
+      });
+    });
+  }
+
+  async function beginDesktopAppUpgrade(appId) {
+    const app = state.apps.list.find((a) => a.id === appId);
+    if (!app || state.busy) return;
+
+    const isAppStore = app.source === 'appstore';
+    const methodText = isAppStore
+      ? (state.apps.hasMas ? `通过 mas CLI 更新（id: ${app.appStoreId}）` : '打开 App Store 应用页面进行更新')
+      : `从 Sparkle 更新源下载并替换安装`;
+
+    showModal({
+      title: `更新 ${app.name}`,
+      sub: app.path,
+      body: `
+        <div class="impact-row"><span class="label">当前版本</span><span class="value">${esc(app.version || '—')}</span></div>
+        ${app.latestVersion ? `<div class="impact-row"><span class="label">最新版本</span><span class="value big">${esc(app.latestVersion)}</span></div>` : ''}
+        <div class="impact-row"><span class="label">更新方式</span><span class="value">${esc(methodText)}</span></div>
+        ${app.requiresAdmin && !isAppStore ? '<div class="notice info" style="margin-top:10px">替换应用需要管理员权限，稍后将弹出系统授权框。</div>' : ''}
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn primary" id="modal-confirm">确认更新</button>`,
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executeDesktopAppAction('upgrade', app, {}));
+  }
+
+  async function executeDesktopAppAction(action, app, extra) {
+    state.busy = true;
+    closeModal();
+    const isUpgrade = action === 'upgrade';
+
+    showModal({
+      title: `${isUpgrade ? '正在更新' : '正在卸载'} ${app.name}`,
+      sub: app.path,
+      body: '<div class="log-view" id="log-view"></div>',
+      actions: '<button class="btn ghost" id="modal-close-log" disabled>执行中…</button>',
+      dismissible: false,
+    });
+
+    const logView = $('#log-view');
+    const append = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = 'log-line' + (cls ? ` ${cls}` : '');
+      line.textContent = text;
+      logView.appendChild(line);
+      logView.scrollTop = logView.scrollHeight;
+    };
+    const finishBtn = $('#modal-close-log');
+
+    try {
+      const result = await call(
+        isUpgrade ? 'desktopAppUpgrade' : 'desktopAppUninstall',
+        isUpgrade ? { id: app.id } : {
+          id: app.id,
+          deleteMode: extra.deleteMode || 'trash',
+          runNativeScript: !!extra.runNativeScript,
+          resetNetwork: !!extra.resetNetwork,
+          selectedPaths: extra.selectedPaths || [],
+          selectedPermissions: extra.selectedPermissions || [],
+        },
+        (payload) => {
+          if (payload && payload.line) {
+            append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
+          }
+        }
+      );
+
+      if (result.code === 0) {
+        append(isUpgrade ? '✓ 更新操作完成' : '✓ 卸载完成', 'ok');
+        setStatus(isUpgrade ? `${app.name} 更新操作完成` : `${app.name} 已卸载`, 'ok');
+        finishBtn.disabled = false;
+        finishBtn.textContent = '完成';
+        finishBtn.addEventListener('click', closeModal);
+        setTimeout(async () => {
+          closeModal();
+          await loadDesktopApps({ animateRemove: !isUpgrade, label: '正在同步应用列表…' });
+        }, 380);
+      } else {
+        append(`✗ 操作失败，退出码 ${result.code}`, 'err');
+        setStatus('操作失败', 'error');
+        finishBtn.disabled = false;
+        finishBtn.textContent = '关闭';
+        finishBtn.addEventListener('click', closeModal);
+      }
+    } catch (err) {
+      append(`✗ ${err.message}`, 'err');
+      setStatus('操作失败', 'error');
+      finishBtn.disabled = false;
+      finishBtn.textContent = '关闭';
+      finishBtn.addEventListener('click', closeModal);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /* ---------------- npm / 工具缓存 ---------------- */
+
+  async function loadNpmOverview(opts = {}) {
+    const { animateRemove = false } = opts;
+    const npxBody = $('#npm-npx-body');
+    const dataBody = $('#npm-data-body');
+    const activeBody = state.npm.tab === 'data' ? dataBody : npxBody;
+    const isInitial = !state.npm.loaded;
+    setListLoading(activeBody, true, isInitial ? '正在扫描 npm 缓存…' : '正在刷新缓存列表…');
+    try {
+      const data = await call('npmOverview');
+      state.npm.overview = data;
+      state.npm.loaded = true;
+      renderNpmOverview({ animateRemove });
+
+      const gitnexus = await call('npmGitnexusData');
+      state.npm.data = gitnexus || [];
+      renderNpmData({ animateRemove });
+    } catch (err) {
+      if (!state.npm.loaded) {
+        npxBody.innerHTML = `<div class="pip-loading">${esc(err.message)}</div>`;
+      } else {
+        toast(err.message);
+      }
+    } finally {
+      setListLoading(activeBody, false);
+    }
+  }
+
+  function renderNpmOverview(opts = {}) {
+    const o = state.npm.overview;
+    if (!o) return;
+    $('#npm-npx-total').textContent = fmtBytes(o.npxTotal || 0);
+    $('#npm-npx-count').textContent = `${(o.npxEntries || []).length} 个工具缓存`;
+    $('#npm-cacache').textContent = fmtBytes(o.cacacheSize || 0);
+    $('#npm-global-path').textContent = (o.globalPrefix || '—').replace(/^\/Users\/[^/]+/, '~');
+    $('#npm-global-note').textContent = o.globalProtected ? '受保护：TeleAgent 运行时' : (o.globalNote || '');
+
+    const body = $('#npm-npx-body');
+    const entries = o.npxEntries || [];
+    const maxSize = Math.max(1, ...entries.map((e) => e.size || 0));
+
+    patchKeyedRows(body, entries, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: 'npx 缓存为空',
+      getKey: (e) => e.hash,
+      getSig: (e) => `${e.size}|${e.modifiedAt || 0}|${maxSize}`,
+      buildRowHtml: (e) => `
+        <div class="npm-row">
+          <div>
+            <div class="npm-pkg-name" title="${esc(e.description)}">${esc(e.packages.length ? e.packages.join(', ') : e.description)}</div>
+            <div class="npm-pkg-sub">${e.size > 0 ? '占比条' : ''}</div>
+          </div>
+          <div class="npm-size">${fmtBytes(e.size)}<div class="size-bar" style="margin-top:3px"><span style="width:${Math.sqrt(e.size / maxSize) * 100}%"></span></div></div>
+          <div class="npm-time">${fmtDate(e.modifiedAt)}</div>
+          <div class="npm-hash mono" title="${esc(e.hash)}">${esc(e.hash)}</div>
+          <div class="pip-ops"><button class="pip-op-btn danger" data-npx-del="${esc(e.hash)}">删除</button></div>
+        </div>`,
+    });
+  }
+
+  function renderNpmData(opts = {}) {
+    const body = $('#npm-data-body');
+    const list = state.npm.data || [];
+
+    patchKeyedRows(body, list, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: '未发现工具数据目录（如 ~/.gitnexus/registry.json 不存在则为空）',
+      getKey: (e) => e.projectPath,
+      getSig: (e) => `${e.size}|${e.indexedAt || ''}|${e.valid ? 1 : 0}`,
+      buildRowHtml: (e) => `
+        <div class="npm-row">
+          <div>
+            <div class="npm-pkg-name">${esc(e.projectName)}${e.indexedAt ? (e.valid ? '' : ' <span class="badge orange">项目已不存在</span>') : ' <span class="badge blue">未注册</span>'}</div>
+            <div class="npm-pkg-sub" title="${esc(e.projectPath)}">${esc(e.projectPath.replace(/^\/Users\/[^/]+/, '~'))}${e.indexedAt ? '' : ' · 未在 gitnexus 注册表中，删除无注册表影响'}</div>
+          </div>
+          <div class="npm-size">${fmtBytes(e.size)}</div>
+          <div class="npm-time">${esc(e.indexedAt || '—')}</div>
+          <div class="npm-hash mono" title="${esc(e.dataDir)}">${esc(e.dataDir.replace(/^\/Users\/[^/]+/, '~'))}</div>
+          <div class="pip-ops"><button class="pip-op-btn danger" data-gnx-del="${esc(e.projectPath)}">删除</button></div>
+        </div>`,
+    });
+  }
+
+  function findGitnexusEntry(projectPath) {
+    return state.npm.data.find((e) => e.projectPath === projectPath);
+  }
+
+  function beginDeleteNpx(hash) {
+    const entry = (state.npm.overview ? state.npm.overview.npxEntries : []).find((e) => e.hash === hash);
+    if (!entry || state.busy) return;
+    const label = entry.packages.length ? entry.packages.join(', ') : entry.description;
+
+    showModal({
+      title: '删除 npx 缓存',
+      sub: '可再生缓存，删除后 npx 下次运行时自动重新下载',
+      body: `
+        <div class="impact-row"><span class="label">工具</span><span class="value">${esc(label)}</span></div>
+        <div class="impact-row"><span class="label">释放空间</span><span class="value big">${fmtBytes(entry.size)}</span></div>
+        <div class="impact-row"><span class="label">缓存目录</span><span class="value mono">~/.npm/_npx/${esc(entry.hash)}</span></div>
+        <div class="notice info" style="margin-top:10px">这只是 npx 的运行副本，不影响任何已安装软件；下次 npx 运行该工具会重新下载。</div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn danger" id="modal-confirm">删除</button>`,
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executeNpmAction('npmDeleteNpx', { hash }, label, '删除'));
+  }
+
+  function beginDeleteGitnexus(projectPath) {
+    const entry = findGitnexusEntry(projectPath);
+    if (!entry || state.busy) return;
+
+    showModal({
+      title: `删除 ${entry.projectName} 的索引数据`,
+      sub: 'gitnexus 在该项目生成的 .gitnexus 目录',
+      body: `
+        <div class="impact-row"><span class="label">释放空间</span><span class="value big">${fmtBytes(entry.size)}</span></div>
+        <div class="impact-row"><span class="label">数据目录</span><span class="value mono">${esc(entry.dataDir.replace(/^\/Users\/[^/]+/, '~'))}</span></div>
+        <div class="impact-row"><span class="label">注册表</span><span class="value">删除前自动备份并同步反注册</span></div>
+        <div class="notice warn" style="margin-top:10px">删除后该项目如需再用 gitnexus 查询，需重新 analyze 重建索引（大项目可能需要几分钟）。项目本身不受影响。</div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn danger" id="modal-confirm">删除</button>`,
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executeNpmAction('npmDeleteGitnexus', { entry }, `gitnexus · ${entry.projectName}`, '删除索引'));
+  }
+
+  function beginCleanCacache() {
+    if (state.busy) return;
+    const size = state.npm.overview ? state.npm.overview.cacacheSize : 0;
+    showModal({
+      title: '清理 npm 下载缓存',
+      sub: 'npm 官方命令：npm cache clean --force',
+      body: `
+        <div class="impact-row"><span class="label">当前下载缓存</span><span class="value big">${fmtBytes(size)}</span></div>
+        <div class="notice info" style="margin-top:10px">下载缓存是 npm 安装包的留存副本，清理后 npx / npm install 需要时重新下载。</div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn primary" id="modal-confirm">执行清理</button>`,
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', () => executeNpmAction('npmCleanCacache', {}, 'npm 下载缓存', '清理', true));
+  }
+
+  async function executeNpmAction(action, args, label, verb, keepLog) {
+    state.busy = true;
+    closeModal();
+
+    showModal({
+      title: `正在${verb}：${label}`,
+      sub: action === 'npmCleanCacache' ? 'npm cache clean' : '本地文件操作',
+      body: '<div class="log-view" id="log-view"></div>',
+      actions: '<button class="btn ghost" id="modal-close-log" disabled>执行中…</button>',
+      dismissible: false,
+    });
+
+    const logView = $('#log-view');
+    const append = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = 'log-line' + (cls ? ` ${cls}` : '');
+      line.textContent = text;
+      logView.appendChild(line);
+      logView.scrollTop = logView.scrollHeight;
+    };
+
+    const finishBtn = $('#modal-close-log');
+    const retryBtnId = 'modal-retry';
+    let retryBtn = document.getElementById(retryBtnId);
+
+    try {
+      const result = await call(action, args, (payload) => {
+        if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
+      });
+      if (result.code === 0) {
+        append(`✓ ${verb}完成`, 'ok');
+        setStatus(`${label} 已${verb}`, 'ok');
+        finishBtn.disabled = false;
+        finishBtn.textContent = '完成';
+        finishBtn.addEventListener('click', closeModal);
+        setTimeout(async () => {
+          closeModal();
+          await loadNpmOverview({ animateRemove: true });
+        }, 420);
+      } else {
+        append(`✗ 失败，退出码 ${result.code}`, 'err');
+        setStatus(`${verb}失败`, 'error');
+        finishBtn.disabled = false;
+        finishBtn.textContent = '关闭';
+        finishBtn.addEventListener('click', closeModal);
+      }
+    } catch (err) {
+      append(`✗ ${err.message}`, 'err');
+      setStatus(`${verb}失败`, 'error');
+      finishBtn.disabled = false;
+      finishBtn.textContent = '关闭';
+      finishBtn.addEventListener('click', closeModal);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /* ---------------- 清理 ---------------- */
+
+  async function openCleanup() {
+    if (state.busy) return;
+    setStatus('正在检查可清理内容…', 'busy');
+
+    let preview;
+    try {
+      preview = await call('previewCleanup');
+    } catch (err) {
+      setStatus('检查失败', 'error');
+      toast(err.message);
+      return;
+    }
+
+    const autoList = preview.autoremoveFormulae || [];
+
+    showModal({
+      title: '清理缓存与孤立依赖',
+      sub: 'brew cleanup 删除旧版本与下载缓存；brew autoremove 删除无人依赖的包',
+      body: `
+        <div class="impact-row"><span class="label">下载缓存占用</span><span class="value big">${fmtBytes(preview.cacheSize)}</span></div>
+        <div class="impact-row"><span class="label">孤立依赖</span><span class="value">${autoList.length ? `${autoList.length} 个 · ${fmtBytes(preview.autoremoveSize)}` : '无'}</span></div>
+        ${autoList.length ? `<div class="orphan-list">${autoList.slice(0, 30).map((d) => `<span class="dep-chip">${esc(d)}</span>`).join('')}</div>` : ''}
+        ${(preview.skippedFormulae && preview.skippedFormulae.length)
+          ? `<div class="notice info" style="margin-top:10px">已自动跳过 ${preview.skippedFormulae.length} 个基础组件（${esc(preview.skippedFormulae.slice(0, 6).join('、'))}），不会删除。</div>`
+          : ''}
+        <div class="detail-label" style="margin-top:16px">cleanup 预览</div>
+        <div class="code-line" style="max-height:120px;overflow:auto;white-space:pre-wrap">${esc(preview.cleanupOutput || '无输出')}</div>
+        <div class="detail-label" style="margin-top:12px">autoremove 预览</div>
+        <div class="code-line" style="max-height:120px;overflow:auto;white-space:pre-wrap">${esc(preview.autoremoveOutput || '无输出')}</div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn primary" id="modal-run">执行清理</button>`,
+    });
+
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-run').addEventListener('click', executeCleanup);
+  }
+
+  async function executeCleanup() {
+    state.busy = true;
+    closeModal();
+
+    showModal({
+      title: '正在清理',
+      sub: '先执行 brew cleanup，再执行 brew autoremove',
+      body: '<div class="log-view" id="log-view"></div>',
+      actions: '<button class="btn ghost" id="modal-close-log" disabled>执行中…</button>',
+      dismissible: false,
+    });
+
+    const logView = $('#log-view');
+    const append = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = 'log-line' + (cls ? ` ${cls}` : '');
+      line.textContent = text;
+      logView.appendChild(line);
+      logView.scrollTop = logView.scrollHeight;
+    };
+
+    setStatus('正在清理缓存…', 'busy');
+
+    const finish = (message, mode) => {
+      append(message, mode === 'error' ? 'err' : 'ok');
+      setStatus(mode === 'error' ? '清理未完全成功' : '清理完成，正在刷新…', mode === 'error' ? 'error' : 'ok');
+      const btn = $('#modal-close-log');
+      btn.disabled = false;
+      btn.textContent = '完成';
+      btn.addEventListener('click', closeModal);
+    };
+
+    try {
+      await call('cleanup', {}, (payload) => {
+        if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
+      });
+      await call('autoremove', {}, (payload) => {
+        if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
+      });
+      finish('✓ 清理完成', 'ok');
+      setTimeout(async () => {
+        closeModal();
+        try { await scan({ animateRemove: true }); } catch (e) { toast(e.message); }
+      }, 500);
+    } catch (err) {
+      finish(`✗ ${err.message}`, 'error');
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /* ---------------- 事件 ---------------- */
+
+  function bindEvents() {
+    $('#search').addEventListener('input', (e) => {
+      state.query = e.target.value;
+      $('#search-clear').hidden = !state.query;
+      if (state.view === 'cluster') renderClusters();
+      else if (state.view === 'apps') renderDesktopApps();
+      else renderTable();
+    });
+
+    $('#search-clear').addEventListener('click', () => {
+      state.query = '';
+      $('#search').value = '';
+      $('#search-clear').hidden = true;
+      if (state.view === 'cluster') renderClusters();
+      else if (state.view === 'apps') renderDesktopApps();
+      else renderTable();
+    });
+
+    $('#nav').addEventListener('click', (e) => {
+      const btn = e.target.closest('.nav-item');
+      if (!btn) return;
+      setFilter(btn.dataset.filter);
+    });
+
+    $('#nav-space').addEventListener('click', (e) => {
+      const btn = e.target.closest('.nav-item');
+      if (!btn) return;
+      setFilter(btn.dataset.filter);
+    });
+
+    $('#view-switch').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      switchView(btn.dataset.view);
+    });
+
+    $('#btn-refresh').addEventListener('click', async () => {
+      if (state.busy) return;
+      try {
+        if (state.view === 'npm') await refreshNpm();
+        else if (state.view === 'pip') await refreshPip();
+        else if (state.view === 'apps') await loadDesktopApps({ label: '正在刷新应用列表…' });
+        else await scan();
+      } catch (e) { toast(e.message); }
+    });
+
+    $('#table-head').addEventListener('click', (e) => {
+      const cell = e.target.closest('.sortable');
+      if (!cell) return;
+      const key = cell.dataset.sort;
+      if (state.sort.key === key) {
+        state.sort.dir = state.sort.dir === 'asc' ? 'desc' : 'asc';
+      } else {
+        state.sort = { key, dir: key === 'name' ? 'asc' : 'desc' };
+      }
+      $$('#table-head .sortable').forEach((el) => el.classList.remove('sorted-asc', 'sorted-desc'));
+      cell.classList.add(`sorted-${state.sort.dir}`);
+      renderTable();
+    });
+
+    $('#table-body').addEventListener('click', (e) => {
+      const check = e.target.closest('.checkbox');
+      if (check) {
+        e.stopPropagation();
+        const id = check.dataset.check;
+        if (state.selected.has(id)) state.selected.delete(id);
+        else state.selected.add(id);
+        check.classList.toggle('checked', state.selected.has(id));
+        const row = check.closest('.pkg-row');
+        if (row) row.classList.toggle('checked-row', state.selected.has(id));
+        updateSelectionStatus();
+        return;
+      }
+      const row = e.target.closest('.pkg-row');
+      if (!row) return;
+      const pkg = state.packages.find((p) => p.id === row.dataset.id);
+      if (pkg) openDetail(pkg);
+    });
+
+    $('#cluster-grid').addEventListener('click', (e) => {
+      const card = e.target.closest('.cluster-card');
+      if (!card) return;
+      const pkg = state.packages.find((p) => p.name === card.dataset.root);
+      if (pkg) openDetail(pkg);
+    });
+
+    $('#drawer-close').addEventListener('click', closeDrawer);
+
+    $('#drawer').addEventListener('click', (e) => {
+      const reveal = e.target.closest('[data-reveal]');
+      if (reveal) {
+        call('reveal', { path: reveal.dataset.reveal });
+        return;
+      }
+      const copy = e.target.closest('[data-copy]');
+      if (copy) {
+        call('copy', { text: copy.dataset.copy });
+        toast('已复制路径');
+      }
+    });
+
+    $('#btn-cleanup').addEventListener('click', openCleanup);
+
+    $('#pip-envs').addEventListener('click', (e) => {
+      const item = e.target.closest('.pip-env-item');
+      if (item) selectPipEnv(item.dataset.id);
+    });
+    $('#pip-check').addEventListener('click', checkPipOutdated);
+
+    $('#npm-filters').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      state.npm.tab = btn.dataset.npmTab;
+      $$('#npm-filters button').forEach((b) => b.classList.toggle('active', b === btn));
+      $('#npm-npx-view').hidden = state.npm.tab !== 'npx';
+      $('#npm-data-view').hidden = state.npm.tab !== 'data';
+    });
+    $('#npm-clean-cacache').addEventListener('click', beginCleanCacache);
+    $('#npm-npx-body').addEventListener('click', (e) => {
+      const del = e.target.closest('[data-npx-del]');
+      if (del) beginDeleteNpx(del.dataset.npxDel);
+    });
+    $('#npm-data-body').addEventListener('click', (e) => {
+      const del = e.target.closest('[data-gnx-del]');
+      if (del) beginDeleteGitnexus(del.dataset.gnxDel);
+    });
+    $('#pip-table-body').addEventListener('click', (e) => {
+      const up = e.target.closest('[data-pip-upgrade]');
+      if (up) { beginPipUpgrade(up.dataset.pipUpgrade); return; }
+      const un = e.target.closest('[data-pip-uninstall]');
+      if (un) beginPipUninstall(un.dataset.pipUninstall);
+    });
+    $('#apps-check').addEventListener('click', checkDesktopAppsOutdated);
+    $('#apps-table-body').addEventListener('click', (e) => {
+      const up = e.target.closest('[data-app-upgrade]');
+      if (up) { beginDesktopAppUpgrade(up.dataset.appUpgrade); return; }
+      const rev = e.target.closest('[data-app-reveal]');
+      if (rev) { call('reveal', { path: rev.dataset.appReveal }); return; }
+      const un = e.target.closest('[data-app-uninstall]');
+      if (un) beginDesktopAppUninstall(un.dataset.appUninstall);
+    });
+    $('#btn-batch').addEventListener('click', beginBatchUninstall);
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        const runningBtn = $('#modal-close-log');
+        if (runningBtn && runningBtn.disabled) return;   // 任务执行中不允许 Esc 关闭
+        if ($('#modal-root').innerHTML) closeModal();
+        else closeDrawer();
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === 'f') {
+        e.preventDefault();
+        $('#search').focus();
+      }
+    });
+  }
+
+  /* ---------------- 视图与左侧菜单联动 ---------------- */
+
+  function switchView(view) {
+    state.view = view;
+    $$('#view-switch button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+    $('#list-view').hidden = view !== 'list';
+    $('#cluster-view').hidden = view !== 'cluster';
+    $('#apps-view').hidden = view !== 'apps';
+    $('#pip-view').hidden = view !== 'pip';
+    $('#npm-view').hidden = view !== 'npm';
+
+    // 左侧筛选菜单只在「按包」视图生效；簇/桌面应用视图保留搜索
+    const navAvailable = view === 'list';
+    $('#sidebar').classList.toggle('nav-dimmed', !navAvailable);
+    const tip = navAvailable ? '' : '筛选只在「按包」视图生效，点击返回软件列表';
+    $('#nav').title = tip;
+    $('#nav-space').title = tip;
+
+    const searchAvailable = view === 'list' || view === 'cluster' || view === 'apps';
+    const searchInput = $('#search');
+    searchInput.disabled = !searchAvailable;
+    searchInput.closest('.search-box').classList.toggle('search-disabled', !searchAvailable);
+    searchInput.placeholder = searchAvailable ? '搜索名称、描述或路径' : '当前视图不支持搜索';
+    $('#search-clear').hidden = !searchAvailable || !state.query;
+
+    if (view === 'apps' && !state.apps.loaded) {
+      loadDesktopApps();
+    }
+    if (view === 'pip' && !state.pip.envs.length) {
+      loadPipEnvironments();
+    }
+    if (view === 'npm' && !state.npm.loaded) {
+      loadNpmOverview();
+    }
+  }
+
+  async function refreshNpm() {
+    await loadNpmOverview();
+  }
+
+  async function refreshPip() {
+    await loadPipEnvironments();
+    const cur = state.pip.current;
+    if (!cur) return;
+    if (state.pip.envs.some((e) => e.id === cur.id)) {
+      state.pip.current = state.pip.envs.find((e) => e.id === cur.id) || cur;
+      await loadPipPackages();
+    } else if (state.pip.envs.length) {
+      selectPipEnv(state.pip.envs[0].id);
+    } else {
+      state.pip.current = null;
+      renderPipEnvs();
+      $('#pip-env-title').textContent = '选择左侧环境';
+      $('#pip-env-path').textContent = '';
+      $('#pip-check').disabled = true;
+      $('#pip-table-body').innerHTML = '<div class="pip-loading">未发现 Python 环境</div>';
+    }
+  }
+
+  function setFilter(filter) {
+    if (state.view !== 'list') switchView('list');
+    state.filter = filter;
+    $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.filter === filter));
+    renderTable();
+  }
+
+  /* ---------------- 启动 ---------------- */
+
+  async function boot() {
+    bindEvents();
+    call('appInfo').then((info) => {
+      const el = document.getElementById('app-version');
+      if (el && info && info.version) el.textContent = 'v' + info.version;
+    }).catch(() => {});
+    $('#table-body').innerHTML = '<div class="loading-block"><div class="spinner"></div><div>正在读取 Homebrew 数据…</div></div>';
+
+    try {
+      await scan();
+    } catch (err) {
+      setStatus(`启动失败：${err.message}`, 'error');
+      $('#table-body').innerHTML = `<div class="loading-block"><div>读取失败</div><div style="font-size:11px">${esc(err.message)}</div></div>`;
+    }
+  }
+
+  window.addEventListener('error', (e) => {
+    console.error('界面异常', e.error || e.message);
+  });
+
+  boot();
+})();
