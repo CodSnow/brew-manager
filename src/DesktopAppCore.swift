@@ -38,7 +38,8 @@ final class DesktopAppCore {
         "security", "updates", "installer", "receipts", "safari", "finder", "dock", "spotlight",
         "launchpad", "preferencepanes", "quicklook", "screen savers", "services", "spelling",
         "staging", "syncservices", "input methods", "keyboard layouts", "internet plug-ins",
-        "directoryservices", "bluetooth", "wifi", "byhost", "diagnosticreports", "privilegedhelpertools"
+        "directoryservices", "bluetooth", "wifi", "byhost", "diagnosticreports", "privilegedhelpertools",
+        "addressbook", "clouddocs", "callhistorydb", "icdd", "animoji"
     ]
 
     /// macOS 核心 com.apple.* 命名空间永久保护名单，任何情况下禁止列为残留或删除
