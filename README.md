@@ -24,17 +24,19 @@
 
 ```bash
 cd brew-manager
-./build.sh            # 生成 dist/Brew Manager.app（版本来自 VERSION 文件）
+./build.sh            # 生成通用二进制 dist/Brew Manager.app（arm64 + x86_64，版本来自 VERSION 文件）
 ./build-dmg.sh        # 生成拖拽式安装包 dist/Brew Manager-<版本>.dmg
+./release.sh          # 一键产出 通用 .app → DMG → zip → SHA256SUMS.txt
+./release.sh --publish  # 同上，并上传到当前仓库对应 tag 的 GitHub Release（需 gh 已登录）
 ```
 
 ### 版本号门禁
 
-版本唯一真源是根目录 `VERSION` 文件（如 `1.2.0`）：
+版本号遵循语义化版本（`主.次.修订`），唯一真源是根目录 `VERSION` 文件（如 `2.0.0`）：
 
 - `build.sh` 构建时注入 Info.plist（`CFBundleShortVersionString` + 分钟级构建号），界面左下角版本号自动跟随
 - `build-dmg.sh` 用它命名安装包
-- 提交要求：**大功能/大更新升第三位**（1.2.0 → 1.3.0），**小修复/小优化升第四位**（1.2.0 → 1.2.0.1）；VERSION 的改动需与对应代码同一次提交，提交信息带 `[major]` / `[minor]` 标记
+- 规则：不兼容/重大功能升主版本（2.0.0 → 3.0.0），新功能升次版本（2.0.0 → 2.1.0），修复升修订号（2.0.0 → 2.0.1）；`VERSION` 的改动需与对应代码同一次提交，发布时打 `v<版本>` tag
 
 DMG 安装包：双击打开，把 Brew Manager 拖入右侧 Applications 文件夹即完成安装。
 
@@ -84,6 +86,7 @@ DMG 安装包：双击打开，把 Brew Manager 拖入右侧 Applications 文件
 brew-manager/
 ├── build.sh                 构建脚本
 ├── build-dmg.sh             DMG 安装包打包脚本
+├── release.sh               一键发布脚本（通用 app / DMG / zip / SHA256）
 ├── Resources/
 │   ├── Info.plist           Bundle 配置
 │   ├── AppIcon.icns         应用图标
@@ -105,7 +108,7 @@ brew-manager/
 
 - 通过 pkg 安装器分发的 cask，体积已通过 `pkgutil` 收据精确统计；但收据只反映安装时刻的清单，如果事后手工删除或移动了其中部分文件，数值会偏大（缺失文件在统计时自动跳过）
 - 安装时间取自 Homebrew 记录，早期安装的包可能缺失
-- 仅支持 arm64（Apple Silicon），Intel Mac 需调整 `build.sh` 中的 `-target`
+- 支持 Apple Silicon 与 Intel（通用二进制），最低 macOS 13
 
 ## 调试参数
 

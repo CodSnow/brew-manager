@@ -36,19 +36,20 @@ STAGE="$WORK_TMP/$APP_NAME.app"
 
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
-echo "==> 编译 Swift"
-swiftc -O -swift-version 5 -target arm64-apple-macos13.0 \
-  -framework Cocoa -framework WebKit \
-  src/main.swift \
-  src/AppDelegate.swift \
-  src/BrewCore.swift \
-  src/Models.swift \
-  src/Scanner.swift \
-  src/Actions.swift \
-  src/PipCore.swift \
-  src/NpmCore.swift \
-  src/DesktopAppCore.swift \
-  -o "$BUILD_DIR/$EXEC_NAME"
+echo "==> 编译 Swift（通用二进制：arm64 + x86_64，源文件自动收集 src/*.swift）"
+SOURCES=(src/*.swift)
+ARCH_BINS=()
+for ARCH in arm64 x86_64; do
+    OUT_BIN="$BUILD_DIR/$EXEC_NAME-$ARCH"
+    swiftc -O -swift-version 5 -target "$ARCH-apple-macos13.0" \
+      -framework Cocoa -framework WebKit \
+      "${SOURCES[@]}" \
+      -o "$OUT_BIN"
+    ARCH_BINS+=("$OUT_BIN")
+done
+lipo -create "${ARCH_BINS[@]}" -output "$BUILD_DIR/$EXEC_NAME"
+rm -f "${ARCH_BINS[@]}"
+echo "   架构：$(lipo -archs "$BUILD_DIR/$EXEC_NAME")"
 
 echo "==> 在临时目录组装 App Bundle（避开 File Provider 扩展属性）"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
