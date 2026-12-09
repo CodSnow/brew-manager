@@ -25,7 +25,7 @@
 ```bash
 cd brew-manager
 ./build.sh            # 生成通用二进制 dist/Brew Manager.app（arm64 + x86_64，版本来自 VERSION 文件）
-./build-dmg.sh        # 生成拖拽式安装包 dist/Brew Manager-<版本>.dmg
+./build-dmg.sh        # 生成拖拽式安装包 dist/Brew Manager-<版本>.dmg（不编译代码，需先执行 ./build.sh）
 ./release.sh          # 一键产出 通用 .app → DMG → zip → SHA256SUMS.txt
 ./release.sh --publish  # 同上，并上传到当前仓库对应 tag 的 GitHub Release（需 gh 已登录）
 ```
@@ -37,6 +37,31 @@ cd brew-manager
 - `build.sh` 构建时注入 Info.plist（`CFBundleShortVersionString` + 分钟级构建号），界面左下角版本号自动跟随
 - `build-dmg.sh` 用它命名安装包
 - 规则：不兼容/重大功能升主版本（2.0.0 → 3.0.0），新功能升次版本（2.0.0 → 2.1.0），修复升修订号（2.0.0 → 2.0.1）；`VERSION` 的改动需与对应代码同一次提交，发布时打 `v<版本>` tag
+
+### 版本号变更后打包新 DMG
+
+版本号有两处消费时机：`build-dmg.sh` **不编译代码**，只用 `VERSION` 给产物命名（`dist/Brew Manager-<版本>.dmg`），并把 dist 里已有的 app 重新签名后组装成拖拽式安装包；而 App 内 `Info.plist` 的版本是 `build.sh` **编译时**注入的。因此版本号变更后必须重跑 `build.sh`，否则会出现「DMG 文件名是新版本、关于页还是旧版本」的不一致。
+
+标准三步：
+
+```bash
+cd brew-manager
+echo "2.0.2" > VERSION   # ① 升版本号（规则见上，替换为本次发版实际版本）
+./build.sh              # ② 重编译，新版本写入 Info.plist → dist/Brew Manager.app
+./build-dmg.sh          # ③ 打安装包 → dist/Brew Manager-2.0.2.dmg
+```
+
+推荐用一键脚本替代（会先清空 dist 内旧 dmg / zip / SHA256SUMS，避免新旧版本混放）：
+
+```bash
+./release.sh              # build → DMG → zip → SHA256SUMS.txt，产物在 dist/
+./release.sh --publish    # 同上并上传到 GitHub Release 的 v<版本> tag（需 gh 已登录）
+```
+
+注意：
+
+- `build-dmg.sh` 要求 dist 里已有 `Brew Manager.app`（缺失直接退出），且用 `osascript` 驱动 Finder 摆放安装窗口图标，需在图形会话下运行；无图形会话时 DMG 生成可能失败（`release.sh` 会兜底仅发布 zip）
+- 单独执行 `build-dmg.sh` 不清理旧版本安装包，新旧 dmg 会在 dist 中并存
 
 DMG 安装包：双击打开，把 Brew Manager 拖入右侧 Applications 文件夹即完成安装。
 
@@ -119,3 +144,5 @@ brew-manager/
 # 渲染界面并截图后退出（开发验证用）
 "dist/Brew Manager.app/Contents/MacOS/BrewManager" --screenshot /tmp/ui.png
 ```
+
+> AI生成

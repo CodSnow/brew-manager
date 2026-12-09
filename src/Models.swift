@@ -167,6 +167,7 @@ struct DesktopAppInfo: Codable {
     var path: String                // .app 完整路径
     var size: Int64                 // 字节；-1 表示尚未统计
     var installedAt: Double?        // 创建/修改时间戳
+    var lastUsedAt: Double?         // 最近使用时间戳（kMDItemLastUsedDate）
     var source: String              // "appstore" | "sparkle" | "standalone"
     var appStoreId: String          // App Store adamId
     var feedURL: String             // Sparkle SUFeedURL
@@ -238,4 +239,95 @@ struct DesktopAppUninstallPreview: Codable {
     var cacheSize: Int64
     var permissions: [DesktopAppPermissionItem]
     var networkInfo: DesktopAppNetworkInfo
+}
+
+/// 垃圾清理单项（系统/浏览器/社交软件/下载目录/Brew）
+struct CleanCategoryItem: Codable {
+    var id: String                  // 唯一标识
+    var category: String            // "system" | "browser" | "social" | "downloads" | "brew"
+    var name: String                // 展示名
+    var detail: String              // 说明
+    var path: String                // 真实路径（brew 类为空或对应 cache 目录）
+    var size: Int64                 // 字节；-1 表示尚未统计
+    var safety: String              // "safe"（可再生缓存）| "caution"（含下载文件/接收文件，默认不勾选）
+    var defaultChecked: Bool
+    var cleanKind: String           // "trash-dir" | "trash-file" | "brew-cleanup" | "brew-autoremove"
+    var extraFormulae: [String]     // brew-autoremove 时存放目标包列表
+    var subType: String             // 下载文件夹子类型："installer" | "archive" | "media" | "document" | "folder" | "other" | ""
+    var recommended: Bool           // 是否推荐清理（如安装包/压缩包）
+    var modifiedAt: Double?         // 修改时间戳
+}
+
+/// 垃圾清理子项（应用缓存目录内的具体文件或子目录）
+struct CleanChildItem: Codable {
+    var id: String
+    var name: String
+    var path: String
+    var size: Int64
+    var isDir: Bool
+    var modifiedAt: Double?
+}
+
+/// 垃圾清理扫描汇总
+struct CleanScanOverview: Codable {
+    var items: [CleanCategoryItem]
+    var brewSkipped: [String]
+    var totalSafeSize: Int64
+    var totalCautionSize: Int64
+}
+
+/// Docker 镜像
+struct DockerImageInfo: Codable {
+    var id: String
+    var repository: String
+    var tag: String
+    var createdSince: String
+    var size: Int64
+    var sizeText: String
+    var dangling: Bool
+    var inUse: Bool
+}
+
+/// Docker 容器
+struct DockerContainerInfo: Codable {
+    var id: String
+    var name: String
+    var image: String
+    var state: String               // running | exited | created | paused
+    var status: String
+    var size: Int64                 // 虚拟/总占用字节
+    var writableSize: Int64         // 可写层占用字节
+    var sizeText: String
+}
+
+/// Docker 数据卷
+struct DockerVolumeInfo: Codable {
+    var name: String
+    var driver: String
+    var size: Int64                 // 字节（-1 表示未知）
+    var links: Int                  // 被容器引用次数
+}
+
+/// Docker 空间与运行状态概览
+struct DockerOverview: Codable {
+    var installed: Bool
+    var running: Bool
+    var serverVersion: String
+    var hasDockerApp: Bool
+    var vmDiskSize: Int64           // Docker.raw 等磁盘文件实际占用
+    var imagesSize: Int64
+    var imagesReclaimable: Int64
+    var imagesCount: Int
+    var containersSize: Int64
+    var containersReclaimable: Int64
+    var containersCount: Int
+    var volumesSize: Int64
+    var volumesReclaimable: Int64
+    var volumesCount: Int
+    var buildCacheSize: Int64
+    var buildCacheReclaimable: Int64
+    var images: [DockerImageInfo]
+    var containers: [DockerContainerInfo]
+    var volumes: [DockerVolumeInfo]
+    var errorMessage: String
 }

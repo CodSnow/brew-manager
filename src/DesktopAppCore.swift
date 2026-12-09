@@ -190,6 +190,7 @@ final class DesktopAppCore {
 
         let attrs = try? fm.attributesOfItem(atPath: path)
         let installedAt = ((attrs?[.creationDate] as? Date) ?? (attrs?[.modificationDate] as? Date))?.timeIntervalSince1970
+        let lastUsedAt = (NSMetadataItem(url: URL(fileURLWithPath: path))?.value(forAttribute: "kMDItemLastUsedDate") as? Date)?.timeIntervalSince1970
 
         let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path.lowercased()
         let ownerUid = (attrs?[.ownerAccountID] as? NSNumber)?.intValue ?? -1
@@ -223,6 +224,7 @@ final class DesktopAppCore {
             path: path,
             size: unchanged ? (cached?.size ?? -1) : -1,
             installedAt: installedAt,
+            lastUsedAt: lastUsedAt,
             source: source,
             appStoreId: appStoreId,
             feedURL: feedURL,

@@ -11,7 +11,12 @@ VERSION="$(tr -d '[:space:]' < VERSION)"
 VOLNAME="${APP_NAME}"
 
 STAGING=""
+MNT=""
 cleanup() {
+    if [[ -n "$MNT" ]]; then
+        hdiutil detach "$MNT" >/dev/null 2>&1 || true
+        rmdir "$MNT" 2>/dev/null || true
+    fi
     [[ -n "$STAGING" ]] && rm -rf "$STAGING"
     return 0
 }
@@ -20,7 +25,6 @@ trap 'exit 1' INT TERM HUP
 
 TMP_DMG=".temp/tmp-${VOLNAME}.dmg"
 OUT_DMG="dist/${APP_NAME}-${VERSION}.dmg"
-MNT="/Volumes/${VOLNAME}"
 
 command -v hdiutil >/dev/null || { echo "需要 macOS 的 hdiutil"; exit 1; }
 [ -d "dist/${APP_NAME}.app" ] || { echo "请先执行 ./build.sh"; exit 1; }
@@ -49,13 +53,14 @@ rm -f "$TMP_DMG"
 hdiutil create -volname "$VOLNAME" -srcfolder "$STAGING" -format UDRW -ov "$TMP_DMG" >/dev/null
 
 echo "==> 挂载并设置安装窗口布局"
-hdiutil detach "$MNT" >/dev/null 2>&1 || true
+MNT="$(mktemp -d)"
 hdiutil attach "$TMP_DMG" -mountpoint "$MNT" -noverify -noautoopen >/dev/null
 
-LAYOUT_RESULT=$(osascript <<'APPLESCRIPT'
-on run
+LAYOUT_RESULT=$(osascript - "$MNT" <<'APPLESCRIPT'
+on run argv
+    set mntPath to item 1 of argv
     tell application "Finder"
-        tell disk "Brew Manager"
+        tell folder (POSIX file mntPath as alias)
             open
             set current view of container window to icon view
             set toolbar visible of container window to false

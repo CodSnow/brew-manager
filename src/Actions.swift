@@ -264,19 +264,63 @@ final class ActionRunner {
         var candidates: [String] = []
         var collecting = false
         for line in output.split(separator: "\n").map(String.init) {
-            if line.contains("Would autoremove") || line.contains("would be removed") {
+            if line.contains("Would autoremove") || line.contains("would be removed") || line.contains("Autoremoving") {
                 collecting = true
                 continue
             }
             guard collecting else { continue }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("==>") { continue }
+            if trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("==>") { continue }
             if trimmed.hasPrefix("Would") || trimmed.hasPrefix("This operation") { break }
-            if !trimmed.contains(" ") {
-                candidates.append(trimmed)
+            // 兼容单行单个与多列空格分隔的包名
+            for token in trimmed.split(whereSeparator: { $0.isWhitespace }) {
+                let s = String(token)
+                if !s.isEmpty && !candidates.contains(s) {
+                    candidates.append(s)
+                }
             }
         }
         return candidates
+    }
+
+    /// 传递保护：若某个基础组件（如 python@3.12）被保留，它的直接/间接依赖也必须一并跳过，避免卸载报错
+    private func expandProtectedFormulae(in allCandidates: [String], snapshot: ScanSnapshot?) -> Set<String> {
+        var protectedSet = Set(allCandidates.filter { isProtectedFromAutoremove($0) })
+        guard let snapshot else { return protectedSet }
+        var queue = Array(protectedSet)
+        while let current = queue.popLast() {
+            guard let pkg = snapshot.byName[current] else { continue }
+            for dep in pkg.dependencies where !protectedSet.contains(dep) {
+                protectedSet.insert(dep)
+                queue.append(dep)
+            }
+        }
+        return protectedSet
+    }
+
+    /// 拓扑排序（叶节点优先）：确保先卸载上层依赖方，再卸载底层被依赖库
+    private func topoSortLeafFirst(_ targets: [String], snapshot: ScanSnapshot?) -> [String] {
+        guard let snapshot, targets.count > 1 else { return targets }
+        let targetSet = Set(targets)
+        var remaining = Set(targets)
+        var ordered: [String] = []
+
+        while !remaining.isEmpty {
+            // 找出在 remaining 中没有被其他 remaining 包依赖的叶节点
+            let leaves = remaining.filter { name in
+                let dependents = snapshot.byName[name]?.dependents ?? []
+                return !dependents.contains { targetSet.contains($0) && remaining.contains($0) && $0 != name }
+            }.sorted()
+
+            if leaves.isEmpty {
+                ordered.append(contentsOf: remaining.sorted())
+                break
+            }
+            ordered.append(contentsOf: leaves)
+            remaining.subtract(leaves)
+        }
+        return ordered
     }
 
     private func autoremoveCandidates() -> [String] {
@@ -284,13 +328,41 @@ final class ActionRunner {
         return parseAutoremove(result.combined)
     }
 
+    /// 从 `brew cleanup -n` 输出中估算实际可释放大小（解析行尾 `(123.4MB)` 等体积）
+    static func parseCleanupReclaimableBytes(_ output: String) -> Int64 {
+        var total: Int64 = 0
+        let pattern = #"\(([0-9]+(?:\.[0-9]+)?)(B|KB|MB|GB)\)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return 0 }
+        for line in output.split(separator: "\n").map(String.init) {
+            guard line.hasPrefix("Would remove:") else { continue }
+            let ns = line as NSString
+            let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+            guard let m = matches.last, m.numberOfRanges >= 3 else { continue }
+            let numStr = ns.substring(with: m.range(at: 1))
+            let unit = ns.substring(with: m.range(at: 2))
+            guard let val = Double(numStr) else { continue }
+            let mult: Double
+            switch unit {
+            case "GB": mult = 1024 * 1024 * 1024
+            case "MB": mult = 1024 * 1024
+            case "KB": mult = 1024
+            default: mult = 1
+            }
+            total += Int64(val * mult)
+        }
+        return total
+    }
+
     func previewCleanup(snapshot: ScanSnapshot) -> CleanupPreviewResult {
         let cleanup = (try? core.run(["cleanup", "-n"], timeout: 180))?.combined ?? ""
         let autoremove = (try? core.run(["autoremove", "-n"], timeout: 180))?.combined ?? ""
-        let candidates = parseAutoremove(autoremove).filter { !isProtectedFromAutoremove($0) }
-        let skipped = parseAutoremove(autoremove).filter { isProtectedFromAutoremove($0) }
+        let all = parseAutoremove(autoremove)
+        let protectedSet = expandProtectedFormulae(in: all, snapshot: snapshot)
+        let candidates = topoSortLeafFirst(all.filter { !protectedSet.contains($0) }, snapshot: snapshot)
+        let skipped = all.filter { protectedSet.contains($0) }
 
         let autoremoveSize = candidates.reduce(Int64(0)) { $0 + max(0, snapshot.byName[$1]?.size ?? 0) }
+        let reclaimable = Self.parseCleanupReclaimableBytes(cleanup)
 
         return CleanupPreviewResult(
             cleanupOutput: cleanup.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -298,24 +370,25 @@ final class ActionRunner {
             autoremoveFormulae: candidates,
             skippedFormulae: skipped,
             autoremoveSize: autoremoveSize,
-            cacheSize: scanner.cacheSize()
+            cacheSize: reclaimable > 0 ? reclaimable : scanner.cacheSize()
         )
     }
 
-    func runCleanup(onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
+    func runCleanup(pruneAll: Bool = false, onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
         guard acquire() else {
             onLine("已有操作正在进行，请稍后再试")
             completion(1)
             return
         }
-        onLine("$ brew cleanup")
-        core.stream(["cleanup"], onLine: onLine) { code in
+        let args = pruneAll ? ["cleanup", "--prune=all"] : ["cleanup"]
+        onLine("$ brew " + args.joined(separator: " "))
+        core.stream(args, onLine: onLine) { code in
             self.release()
             completion(code)
         }
     }
 
-    func runAutoremove(onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
+    func runAutoremove(snapshot: ScanSnapshot? = nil, onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
         guard acquire() else {
             onLine("已有操作正在进行，请稍后再试")
             completion(1)
@@ -326,17 +399,17 @@ final class ActionRunner {
             defer { self.release() }
 
             let all = self.autoremoveCandidates()
-            // 跳过受保护的基础组件，逐包确认，避免 autoremove 一次性误删关键依赖
-            let targets = all.filter { !self.isProtectedFromAutoremove($0) }
+            let protectedSet = self.expandProtectedFormulae(in: all, snapshot: snapshot)
+            let targets = self.topoSortLeafFirst(all.filter { !protectedSet.contains($0) }, snapshot: snapshot)
             let skipped = all.count - targets.count
 
             if targets.isEmpty {
-                onLine(all.isEmpty ? "没有需要清理的孤立依赖" : "候选均为基础组件，已跳过")
+                onLine(all.isEmpty ? "没有需要清理的孤立依赖" : "候选均为基础组件及其依赖，已跳过")
                 completion(0)
                 return
             }
 
-            onLine("将清理 \(targets.count) 个孤立依赖" + (skipped > 0 ? "，跳过 \(skipped) 个基础组件" : ""))
+            onLine("将清理 \(targets.count) 个孤立依赖" + (skipped > 0 ? "，跳过 \(skipped) 个基础组件/关联依赖" : ""))
 
             var failed = 0
             for name in targets {

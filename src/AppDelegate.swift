@@ -260,6 +260,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             performDesktopAppOpenUninstaller(id: id, args: args)
         case "desktopAppUpgrade":
             performDesktopAppUpgrade(id: id, args: args)
+        case "cleanScan":
+            performCleanScan(id: id)
+        case "cleanListChildren":
+            performCleanListChildren(id: id, args: args)
+        case "cleanExecute":
+            performCleanExecute(id: id, args: args)
+        case "dockerOverview":
+            performDockerOverview(id: id)
+        case "dockerStartApp":
+            resolve(id, ["ok": DockerCore.shared.startDockerDesktop()])
+        case "dockerAction":
+            performDockerAction(id: id, args: args)
         case "previewCleanup":
             previewCleanup(id: id)
         case "cleanup":
@@ -742,6 +754,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         })
     }
 
+    // MARK: - 综合垃圾清理
+
+    private func performCleanScan(id: String) {
+        let brewSnap = snapshot
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let overview = CleanCore.shared.scan(brewSnapshot: brewSnap)
+            self.resolve(id, Self.toJSONable(overview))
+        }
+    }
+
+    private func performCleanListChildren(id: String, args: [String: Any]) {
+        guard let parentId = args["id"] as? String else {
+            reject(id, "参数缺失")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let children = CleanCore.shared.listChildren(parentId: parentId)
+            self.resolve(id, ["children": Self.toJSONable(children)])
+        }
+    }
+
+    private func performCleanExecute(id: String, args: [String: Any]) {
+        var targets: [CleanCore.CleanTarget] = []
+        if let rawItems = args["items"] as? [[String: Any]] {
+            for raw in rawItems {
+                guard let itemId = raw["id"] as? String else { continue }
+                let childPaths = raw["childPaths"] as? [String]
+                targets.append(CleanCore.CleanTarget(id: itemId, childPaths: childPaths))
+            }
+        } else if let ids = args["ids"] as? [String] {
+            targets = ids.map { CleanCore.CleanTarget(id: $0, childPaths: nil) }
+        } else {
+            reject(id, "参数缺失")
+            return
+        }
+
+        CleanCore.shared.cleanSelected(targets: targets, brewSnapshot: snapshot, onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
+    // MARK: - Docker
+
+    private func performDockerOverview(id: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let overview = DockerCore.shared.overview()
+            self.resolve(id, Self.toJSONable(overview))
+        }
+    }
+
+    private func performDockerAction(id: String, args: [String: Any]) {
+        guard let op = args["op"] as? String else {
+            reject(id, "参数缺失")
+            return
+        }
+        let target = (args["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cmdArgs: [String]
+        switch op {
+        case "rmi":
+            guard !target.isEmpty else { reject(id, "缺少镜像 ID"); return }
+            cmdArgs = ["rmi", target]
+        case "rm":
+            guard !target.isEmpty else { reject(id, "缺少容器 ID"); return }
+            cmdArgs = ["rm", target]
+        case "stop":
+            guard !target.isEmpty else { reject(id, "缺少容器 ID"); return }
+            cmdArgs = ["stop", target]
+        case "volumeRm":
+            guard !target.isEmpty else { reject(id, "缺少数据卷名称"); return }
+            cmdArgs = ["volume", "rm", target]
+        case "builderPrune":
+            cmdArgs = ["builder", "prune", "-f"]
+        case "systemPrune":
+            cmdArgs = ["system", "prune", "-f"]
+        default:
+            reject(id, "不支持的 Docker 操作：\(op)")
+            return
+        }
+
+        DockerCore.shared.runDockerAction(args: cmdArgs, onLine: { [weak self] line in
+            self?.stream(id, ["line": line])
+        }, completion: { [weak self] code in
+            guard let self else { return }
+            self.done(id, code)
+            self.resolve(id, ["code": code])
+        })
+    }
+
     // MARK: - 清理
 
     private func previewCleanup(id: String) {
@@ -769,6 +876,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func performAutoremove(id: String) {
         runner.runAutoremove(
+            snapshot: snapshot,
             onLine: { [weak self] line in self?.stream(id, ["line": line]) },
             completion: { [weak self] code in
                 guard let self else { return }

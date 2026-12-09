@@ -443,12 +443,31 @@ button {
   color: var(--text-3);
 }
 
-.table-head .sortable { cursor: default; }
-.table-head .sortable:hover { color: var(--text-2); }
-.table-head .sortable::after { content: ""; }
+.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.12s ease;
+}
+.sortable:hover { color: var(--text-2); }
+.sortable::after {
+  content: " ↕";
+  opacity: 0.35;
+  font-size: 9.5px;
+}
+.sortable:hover::after { opacity: 0.75; }
 
-.table-head .sortable.sorted-asc::after { content: " ↑"; }
-.table-head .sortable.sorted-desc::after { content: " ↓"; }
+.sortable.sorted-asc,
+.sortable.sorted-desc { color: var(--text); }
+.sortable.sorted-asc::after {
+  content: " ↑";
+  opacity: 1;
+  color: var(--accent);
+}
+.sortable.sorted-desc::after {
+  content: " ↓";
+  opacity: 1;
+  color: var(--accent);
+}
 
 .table-body {
   flex: 1;
@@ -1567,7 +1586,7 @@ button {
 .apps-table-head,
 .apps-row {
   display: grid;
-  grid-template-columns: minmax(200px, 1.4fr) 140px 88px 96px 110px 176px;
+  grid-template-columns: minmax(180px, 1.3fr) 128px 84px 110px 92px 96px 170px;
   align-items: center;
   gap: 8px;
 }
@@ -1966,4 +1985,349 @@ button {
   transform: scale(0.985);
   overflow: hidden !important;
   pointer-events: none !important;
+}
+
+/* ---------- 综合垃圾清理视图 ---------- */
+#clean-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#clean-view[hidden] {
+  display: none;
+}
+
+.clean-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.clean-cats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  overflow-x: auto;
+  flex: 0 0 auto;
+}
+
+.clean-cats button {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-soft);
+  color: var(--text-2);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.clean-cats button:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.clean-cats button.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 500;
+}
+
+.clean-dl-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-soft);
+  flex: 0 0 auto;
+}
+
+.clean-dl-bar[hidden] {
+  display: none;
+}
+
+.clean-dl-types {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+}
+
+.clean-dl-types button {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.clean-dl-types button:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.clean-dl-types button.active {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--panel);
+  font-weight: 500;
+}
+
+.clean-dl-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.clean-table-head,
+.clean-row {
+  display: grid;
+  grid-template-columns: 32px minmax(190px, 1.5fr) 98px 88px 92px 86px 84px;
+  align-items: center;
+  gap: 8px;
+}
+
+.clean-table-head {
+  height: 30px;
+  flex: 0 0 30px;
+  padding: 0 16px 0 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-soft);
+}
+
+.clean-table-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.clean-row {
+  min-height: 48px;
+  padding: 6px 16px 6px 10px;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.1s ease;
+}
+
+.clean-row:hover {
+  background: var(--hover);
+}
+
+.clean-col-check {
+  display: flex;
+  justify-content: center;
+}
+
+.clean-size {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.clean-ops {
+  display: flex;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.clean-row-wrap {
+  border-bottom: 1px solid var(--border);
+}
+
+.clean-row-wrap .clean-row {
+  border-bottom: none;
+}
+
+.clean-expand-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  transition: all 0.12s ease;
+}
+
+.clean-expand-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.clean-children {
+  background: var(--panel-soft);
+  border-top: 1px dashed var(--border);
+  padding: 2px 0;
+}
+
+.clean-child-row {
+  display: grid;
+  grid-template-columns: 32px minmax(168px, 1.5fr) 98px 88px 92px 86px 84px;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 16px 4px 32px;
+  font-size: 11.5px;
+  border-top: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.clean-date {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.clean-child-row:first-child {
+  border-top: none;
+}
+
+.clean-child-row:hover {
+  background: var(--hover);
+}
+
+.checkbox.indeterminate {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.checkbox.indeterminate::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  top: 50%;
+  height: 1.8px;
+  background: #fff;
+  transform: translateY(-50%);
+  border-radius: 1px;
+}
+
+/* ---------- Docker 视图 ---------- */
+#docker-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#docker-view[hidden] {
+  display: none;
+}
+
+#docker-active,
+#docker-images-pane,
+#docker-containers-pane,
+#docker-volumes-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#docker-active[hidden],
+#docker-images-pane[hidden],
+#docker-containers-pane[hidden],
+#docker-volumes-pane[hidden] {
+  display: none;
+}
+
+.docker-quick-ops {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.docker-offline {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px;
+  text-align: center;
+}
+
+.docker-offline[hidden] {
+  display: none;
+}
+
+.docker-offline-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.docker-offline-sub {
+  font-size: 12px;
+  color: var(--text-3);
+  max-width: 460px;
+}
+
+.docker-table-head,
+.docker-row {
+  display: grid;
+  grid-template-columns: minmax(190px, 1.5fr) 112px 92px 128px 88px 128px;
+  align-items: center;
+  gap: 8px;
+}
+
+.docker-vol-head,
+.docker-vol-row {
+  grid-template-columns: minmax(220px, 1.8fr) 90px 96px 90px 104px;
+}
+
+.docker-table-head {
+  height: 30px;
+  flex: 0 0 30px;
+  padding: 0 16px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-soft);
+}
+
+.docker-table-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.docker-row {
+  min-height: 46px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.1s ease;
+}
+
+.docker-row:hover {
+  background: var(--hover);
 }

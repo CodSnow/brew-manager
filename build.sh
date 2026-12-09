@@ -13,7 +13,7 @@ BUILD_DIR=".build"
 DIST_DIR="dist"
 APP="$DIST_DIR/$APP_NAME.app"
 
-# 版本单一真源：VERSION 文件（大更新升第三位，小修复升第四位）
+# 版本单一真源：VERSION 文件（语义化版本：主.次.修订）
 VERSION="$(tr -d '[:space:]' < VERSION)"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
     echo "✗ VERSION 文件格式错误：$VERSION（应为如 1.2.0 或 1.2.0.1）" >&2

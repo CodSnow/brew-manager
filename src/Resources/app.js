@@ -9,9 +9,11 @@
     packages: [],
     clusters: [],
     overview: {},
-    pip: { envs: [], current: null, packages: [], loaded: false, checking: false },
-    npm: { overview: null, data: [], loaded: false, tab: 'npx' },
-    apps: { list: [], loaded: false, checking: false, hasMas: false },
+    pip: { envs: [], current: null, packages: [], loaded: false, checking: false, sort: { key: 'name', dir: 'asc' } },
+    npm: { overview: null, data: [], loaded: false, tab: 'npx', npxSort: { key: 'size', dir: 'desc' }, dataSort: { key: 'size', dir: 'desc' } },
+    apps: { list: [], loaded: false, checking: false, hasMas: false, sort: { key: 'name', dir: 'asc' } },
+    clean: { items: [], selected: new Set(), expanded: new Set(), children: {}, childSelected: {}, cat: 'all', dlType: 'all', loaded: false, sort: { key: 'none', dir: 'desc' }, brewSkipped: [] },
+    docker: { overview: null, loaded: false, tab: 'images', imgSort: { key: 'size', dir: 'desc' }, ctrSort: { key: 'size', dir: 'desc' }, volSort: { key: 'size', dir: 'desc' } },
     filter: 'all',
     query: '',
     sort: { key: 'size', dir: 'desc' },
@@ -85,6 +87,41 @@
     $('#status-text').textContent = text;
     const dot = $('#status-dot');
     dot.className = 'status-dot' + (mode ? ` ${mode}` : '');
+  }
+
+  function sortList(list, sortState, getters) {
+    const { key, dir } = sortState;
+    const getter = getters[key];
+    if (!getter) return list;
+    return [...list].sort((a, b) => {
+      const va = getter(a);
+      const vb = getter(b);
+      let cmp = 0;
+      if (typeof va === 'string' || typeof vb === 'string') {
+        cmp = String(va || '').localeCompare(String(vb || ''));
+      } else {
+        cmp = (va ?? -1) - (vb ?? -1);
+      }
+      return dir === 'asc' ? cmp : -cmp;
+    });
+  }
+
+  function bindTableSort(headSelector, getSort, setSort, onChange) {
+    const head = $(headSelector);
+    if (!head) return;
+    head.addEventListener('click', (e) => {
+      const cell = e.target.closest('.sortable');
+      if (!cell) return;
+      const key = cell.dataset.sort;
+      const cur = getSort();
+      const next = cur.key === key
+        ? { key, dir: cur.dir === 'asc' ? 'desc' : 'asc' }
+        : { key, dir: key === 'name' ? 'asc' : 'desc' };
+      setSort(next);
+      head.querySelectorAll('.sortable').forEach((el) => el.classList.remove('sorted-asc', 'sorted-desc'));
+      cell.classList.add(`sorted-${next.dir}`);
+      onChange();
+    });
   }
 
   let activeRefreshCount = 0;
@@ -1104,7 +1141,10 @@
   }
 
   function renderPipTable(opts = {}) {
-    const list = state.pip.packages;
+    const list = sortList(state.pip.packages, state.pip.sort, {
+      name: (p) => p.name,
+      size: (p) => (p.size != null && p.size >= 0 ? p.size : -1),
+    });
     const body = $('#pip-table-body');
 
     const srcLabel = (pkg) => {
@@ -1380,12 +1420,17 @@
   function renderDesktopApps(opts = {}) {
     const body = $('#apps-table-body');
     const q = (state.query || '').trim().toLowerCase();
-    const list = state.apps.list.filter((app) => {
+    const filtered = state.apps.list.filter((app) => {
       if (!q) return true;
       return app.name.toLowerCase().includes(q)
         || (app.displayName || '').toLowerCase().includes(q)
         || (app.bundleId || '').toLowerCase().includes(q)
         || app.path.toLowerCase().includes(q);
+    });
+    const list = sortList(filtered, state.apps.sort, {
+      name: (a) => a.name,
+      size: (a) => (a.size != null && a.size >= 0 ? a.size : -1),
+      date: (a) => a.lastUsedAt || a.installedAt || 0,
     });
 
     const sub = $('#apps-sub');
@@ -1400,7 +1445,7 @@
       animateRemove: !!opts.animateRemove,
       emptyHtml: '没有匹配的桌面应用',
       getKey: (app) => app.id,
-      getSig: (app) => `${app.version}|${app.buildVersion}|${app.size}|${app.source}|${app.outdated ? 1 : 0}|${app.latestVersion || ''}|${app.isRunning ? 1 : 0}|${app.uninstallable ? 1 : 0}|${app.hasNativeUninstaller ? 1 : 0}|${app.icon ? app.icon.length : 0}`,
+      getSig: (app) => `${app.version}|${app.buildVersion}|${app.size}|${app.lastUsedAt || 0}|${app.installedAt || 0}|${app.source}|${app.outdated ? 1 : 0}|${app.latestVersion || ''}|${app.isRunning ? 1 : 0}|${app.uninstallable ? 1 : 0}|${app.hasNativeUninstaller ? 1 : 0}|${app.icon ? app.icon.length : 0}`,
       buildRowHtml: (app) => {
         const iconHtml = app.icon
           ? `<img class="apps-icon" src="${app.icon}" alt="">`
@@ -1426,6 +1471,12 @@
 
         const canUpdate = app.outdated || (app.source === 'appstore' && !!app.appStoreId);
         const updateBtnLabel = app.outdated ? '更新' : (app.source === 'appstore' ? 'App Store' : '更新');
+        const dateVal = app.lastUsedAt || app.installedAt;
+        const dateTip = [
+          app.lastUsedAt ? `最近使用：${fmtDate(app.lastUsedAt)}` : '最近使用：无记录',
+          app.installedAt ? `安装时间：${fmtDate(app.installedAt)}` : ''
+        ].filter(Boolean).join(' · ');
+        const dateTag = app.lastUsedAt ? '' : (app.installedAt ? ' (装)' : '');
 
         return `
           <div class="apps-row">
@@ -1438,6 +1489,7 @@
             </div>
             <div class="apps-ver">${verHtml}</div>
             <div class="apps-size">${app.size >= 0 ? fmtBytes(app.size) : '统计中'}</div>
+            <div class="clean-date" title="${esc(dateTip)}">${fmtDate(dateVal)}${dateTag}</div>
             <div>${appSourceBadge(app.source)}</div>
             <div>${statusHtml}</div>
             <div class="apps-ops">
@@ -1843,6 +1895,250 @@
     }
   }
 
+  /* ---------------- Docker 管理 ---------------- */
+
+  async function loadDockerOverview(opts = {}) {
+    const { animateRemove = false } = opts;
+    const activeBody = state.docker.tab === 'containers'
+      ? $('#docker-containers-body')
+      : (state.docker.tab === 'volumes' ? $('#docker-volumes-body') : $('#docker-images-body'));
+    const isInitial = !state.docker.loaded;
+    setListLoading(activeBody, true, isInitial ? '正在读取 Docker 状态与空间占用…' : '正在刷新 Docker 列表…');
+    setStatus('正在扫描 Docker 镜像、容器与构建缓存…', 'busy');
+    try {
+      const data = await call('dockerOverview');
+      state.docker.overview = data;
+      state.docker.loaded = true;
+      renderDockerView({ animateRemove });
+      if (data.running) {
+        setStatus(`Docker v${data.serverVersion} · ${data.imagesCount} 个镜像 · ${data.containersCount} 个容器`, 'ok');
+      } else {
+        setStatus(data.installed ? 'Docker 服务未运行' : '未安装 Docker', 'ok');
+      }
+    } catch (err) {
+      toast(`读取 Docker 失败：${err.message}`);
+      setStatus('Docker 读取失败', 'error');
+    } finally {
+      setListLoading(activeBody, false);
+    }
+  }
+
+  function renderDockerView(opts = {}) {
+    const o = state.docker.overview;
+    if (!o) return;
+
+    $('#docker-images-size').textContent = o.running ? fmtBytes(o.imagesSize || 0) : '—';
+    $('#docker-images-foot').textContent = o.running ? `${o.imagesCount} 个 · 可回收 ${fmtBytes(o.imagesReclaimable || 0)}` : '需要启动 Docker';
+    $('#docker-containers-size').textContent = o.running ? fmtBytes(o.containersSize || 0) : '—';
+    $('#docker-containers-foot').textContent = o.running ? `${o.containersCount} 个 · 可回收 ${fmtBytes(o.containersReclaimable || 0)}` : '—';
+    $('#docker-build-size').textContent = o.running ? fmtBytes(o.buildCacheSize || 0) : '—';
+    $('#docker-build-foot').textContent = o.running ? `可回收 ${fmtBytes(o.buildCacheReclaimable || 0)}` : '—';
+    $('#docker-vm-foot').textContent = o.vmDiskSize > 0 ? `虚拟磁盘占用 ${fmtBytes(o.vmDiskSize)}` : '镜像/容器/缓存';
+
+    const offline = $('#docker-offline');
+    const active = $('#docker-active');
+    $('#docker-prune-builder').disabled = !o.running;
+    $('#docker-prune-system').disabled = !o.running;
+
+    if (!o.running) {
+      offline.hidden = false;
+      active.hidden = true;
+      $('#docker-offline-title').textContent = o.installed ? 'Docker Daemon 未运行' : '未检测到 Docker';
+      $('#docker-offline-sub').textContent = o.errorMessage || '请先启动 Docker Desktop 后再查看和清理镜像、容器与构建缓存。';
+      $('#docker-start-app').hidden = !o.hasDockerApp;
+      return;
+    }
+
+    offline.hidden = true;
+    active.hidden = false;
+
+    const q = (state.query || '').trim().toLowerCase();
+
+    // 1. 镜像
+    const rawImgs = (o.images || []).filter((m) => !q || m.repository.toLowerCase().includes(q) || m.tag.toLowerCase().includes(q) || m.id.toLowerCase().includes(q));
+    const imgs = sortList(rawImgs, state.docker.imgSort, {
+      name: (m) => `${m.repository}:${m.tag}`,
+      size: (m) => m.size || 0,
+    });
+    patchKeyedRows($('#docker-images-body'), imgs, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: '没有匹配的 Docker 镜像',
+      getKey: (m) => m.id,
+      getSig: (m) => `${m.repository}|${m.tag}|${m.size}|${m.inUse ? 1 : 0}|${m.dangling ? 1 : 0}`,
+      buildRowHtml: (m) => {
+        const shortId = m.id.replace(/^sha256:/, '').slice(0, 12);
+        const statusBadge = m.inUse
+          ? '<span class="badge blue">使用中</span>'
+          : (m.dangling ? '<span class="badge orange">悬空镜像</span>' : '<span class="badge green">未占用</span>');
+        return `
+          <div class="docker-row">
+            <div class="apps-name-wrap">
+              <div class="apps-name" title="${esc(m.repository)}:${esc(m.tag)}">${esc(m.repository)}:<span style="color:var(--text-3)">${esc(m.tag)}</span></div>
+            </div>
+            <div class="npm-hash mono">${esc(shortId)}</div>
+            <div class="clean-size">${m.size > 0 ? fmtBytes(m.size) : esc(m.sizeText)}</div>
+            <div class="apps-meta">${esc(m.createdSince || '—')}</div>
+            <div>${statusBadge}</div>
+            <div class="apps-ops">
+              <button class="pip-op-btn danger" data-docker-op="rmi" data-docker-target="${esc(m.id)}" data-docker-label="${esc(m.repository + ':' + m.tag)}" ${m.inUse ? 'disabled title="有容器正在引用该镜像"' : ''}>删除</button>
+            </div>
+          </div>`;
+      },
+    });
+
+    // 2. 容器
+    const rawCtrs = (o.containers || []).filter((c) => !q || c.name.toLowerCase().includes(q) || c.image.toLowerCase().includes(q) || c.id.toLowerCase().includes(q));
+    const ctrs = sortList(rawCtrs, state.docker.ctrSort, {
+      name: (c) => c.name,
+      size: (c) => c.size || 0,
+    });
+    patchKeyedRows($('#docker-containers-body'), ctrs, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: '没有匹配的 Docker 容器',
+      getKey: (c) => c.id,
+      getSig: (c) => `${c.name}|${c.state}|${c.status}|${c.size}`,
+      buildRowHtml: (c) => {
+        const isRunning = c.state === 'running';
+        const statusBadge = isRunning
+          ? '<span class="badge green">运行中</span>'
+          : '<span class="badge gray">已停止</span>';
+        return `
+          <div class="docker-row">
+            <div class="apps-name-wrap">
+              <div class="apps-name" title="${esc(c.name)}">${esc(c.name)}</div>
+              <div class="apps-meta" title="${esc(c.image)}">${esc(c.image)}</div>
+            </div>
+            <div class="npm-hash mono">${esc(c.id.slice(0, 12))}</div>
+            <div class="clean-size" title="${esc(c.sizeText)}">${c.size > 0 ? fmtBytes(c.size) : '0 B'}</div>
+            <div class="apps-meta" title="${esc(c.status)}">${esc(c.status || c.state)}</div>
+            <div>${statusBadge}</div>
+            <div class="apps-ops">
+              ${isRunning
+                ? `<button class="pip-op-btn" data-docker-op="stop" data-docker-target="${esc(c.id)}" data-docker-label="${esc(c.name)}">停止</button>`
+                : `<button class="pip-op-btn danger" data-docker-op="rm" data-docker-target="${esc(c.id)}" data-docker-label="${esc(c.name)}">删除</button>`}
+            </div>
+          </div>`;
+      },
+    });
+
+    // 3. 数据卷
+    const rawVols = (o.volumes || []).filter((v) => !q || v.name.toLowerCase().includes(q));
+    const vols = sortList(rawVols, state.docker.volSort, {
+      name: (v) => v.name,
+      size: (v) => v.size || 0,
+    });
+    patchKeyedRows($('#docker-volumes-body'), vols, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: '没有匹配的 Docker 数据卷',
+      getKey: (v) => v.name,
+      getSig: (v) => `${v.size}|${v.links}`,
+      buildRowHtml: (v) => {
+        const inUse = v.links > 0;
+        return `
+          <div class="docker-row docker-vol-row">
+            <div class="apps-name-wrap">
+              <div class="apps-name mono" title="${esc(v.name)}">${esc(v.name)}</div>
+            </div>
+            <div class="apps-meta">${esc(v.driver)}</div>
+            <div class="clean-size">${v.size >= 0 ? fmtBytes(v.size) : '—'}</div>
+            <div>${inUse ? `<span class="badge blue">引用 ${v.links}</span>` : '<span class="badge green">未挂载</span>'}</div>
+            <div class="apps-ops">
+              <button class="pip-op-btn danger" data-docker-op="volumeRm" data-docker-target="${esc(v.name)}" data-docker-label="${esc(v.name)}" ${inUse ? 'disabled title="仍有容器挂载此数据卷"' : ''}>删除</button>
+            </div>
+          </div>`;
+      },
+    });
+  }
+
+  function runDockerConfirmAction(op, target, label) {
+    if (state.busy) return;
+    const titles = {
+      rmi: `删除镜像 ${label}`,
+      rm: `删除容器 ${label}`,
+      stop: `停止容器 ${label}`,
+      volumeRm: `删除数据卷 ${label}`,
+      builderPrune: '清理 Docker 构建缓存',
+      systemPrune: '一键清理 Docker 悬空资源',
+    };
+    const cmds = {
+      rmi: `docker rmi ${target}`,
+      rm: `docker rm ${target}`,
+      stop: `docker stop ${target}`,
+      volumeRm: `docker volume rm ${target}`,
+      builderPrune: 'docker builder prune -f',
+      systemPrune: 'docker system prune -f',
+    };
+    const notes = {
+      volumeRm: '数据卷中可能保存了数据库等持久化数据，删除后不可恢复。',
+      systemPrune: '将清理所有已停止的容器、未使用的网络、悬空镜像及构建缓存（不会删除命名数据卷）。',
+      builderPrune: '仅清理 BuildKit 构建缓存，不影响现有镜像和容器。',
+    };
+
+    showModal({
+      title: titles[op] || 'Docker 操作',
+      sub: cmds[op] || '',
+      body: `
+        <div class="impact-row"><span class="label">执行命令</span><span class="value mono">${esc(cmds[op] || '')}</span></div>
+        ${notes[op] ? `<div class="notice ${op === 'volumeRm' ? 'warn' : 'info'}" style="margin-top:10px">${notes[op]}</div>` : ''}
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn ${op === 'stop' ? 'primary' : 'danger'}" id="modal-confirm">确认执行</button>`,
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', async () => {
+      state.busy = true;
+      closeModal();
+      showModal({
+        title: `正在执行：${titles[op] || op}`,
+        sub: cmds[op] || '',
+        body: '<div class="log-view" id="log-view"></div>',
+        actions: '<button class="btn ghost" id="modal-close-log" disabled>执行中…</button>',
+        dismissible: false,
+      });
+      const logView = $('#log-view');
+      const append = (text, cls) => {
+        const line = document.createElement('div');
+        line.className = 'log-line' + (cls ? ` ${cls}` : '');
+        line.textContent = text;
+        logView.appendChild(line);
+        logView.scrollTop = logView.scrollHeight;
+      };
+      const finishBtn = $('#modal-close-log');
+
+      try {
+        const res = await call('dockerAction', { op, target: target || '' }, (payload) => {
+          if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
+        });
+        if (res && res.code === 0) {
+          append('✓ 执行完成', 'ok');
+          setStatus('Docker 清理完成', 'ok');
+          finishBtn.disabled = false;
+          finishBtn.textContent = '完成';
+          finishBtn.addEventListener('click', closeModal);
+          setTimeout(async () => {
+            closeModal();
+            await loadDockerOverview({ animateRemove: op !== 'stop' });
+          }, 450);
+        } else {
+          append(`✗ 操作失败，退出码 ${res ? res.code : 1}`, 'err');
+          setStatus('Docker 操作失败', 'error');
+          finishBtn.disabled = false;
+          finishBtn.textContent = '关闭';
+          finishBtn.addEventListener('click', closeModal);
+        }
+      } catch (err) {
+        append(`✗ ${err.message}`, 'err');
+        setStatus('Docker 操作失败', 'error');
+        finishBtn.disabled = false;
+        finishBtn.textContent = '关闭';
+        finishBtn.addEventListener('click', closeModal);
+      } finally {
+        state.busy = false;
+      }
+    });
+  }
+
   /* ---------------- npm / 工具缓存 ---------------- */
 
   async function loadNpmOverview(opts = {}) {
@@ -1882,7 +2178,12 @@
     $('#npm-global-note').textContent = o.globalProtected ? '受保护：TeleAgent 运行时' : (o.globalNote || '');
 
     const body = $('#npm-npx-body');
-    const entries = o.npxEntries || [];
+    const rawEntries = o.npxEntries || [];
+    const entries = sortList(rawEntries, state.npm.npxSort, {
+      name: (e) => (e.packages.length ? e.packages.join(', ') : e.description),
+      size: (e) => e.size || 0,
+      time: (e) => e.modifiedAt || 0,
+    });
     const maxSize = Math.max(1, ...entries.map((e) => e.size || 0));
 
     patchKeyedRows(body, entries, {
@@ -1906,7 +2207,11 @@
 
   function renderNpmData(opts = {}) {
     const body = $('#npm-data-body');
-    const list = state.npm.data || [];
+    const list = sortList(state.npm.data || [], state.npm.dataSort, {
+      name: (e) => e.projectName,
+      size: (e) => e.size || 0,
+      time: (e) => e.indexedAt || '',
+    });
 
     patchKeyedRows(body, list, {
       animateRemove: !!opts.animateRemove,
@@ -2123,22 +2428,382 @@
     };
 
     try {
-      await call('cleanup', {}, (payload) => {
+      const r1 = await call('cleanup', {}, (payload) => {
         if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
       });
-      await call('autoremove', {}, (payload) => {
+      const r2 = await call('autoremove', {}, (payload) => {
         if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
       });
-      finish('✓ 清理完成', 'ok');
-      setTimeout(async () => {
-        closeModal();
-        try { await scan({ animateRemove: true }); } catch (e) { toast(e.message); }
-      }, 500);
+      const ok = (!r1 || r1.code === 0) && (!r2 || r2.code === 0);
+      if (ok) {
+        finish('✓ 清理完成', 'ok');
+        setTimeout(async () => {
+          closeModal();
+          try { await scan({ animateRemove: true }); } catch (e) { toast(e.message); }
+        }, 500);
+      } else {
+        finish('✗ 部分清理未能完成，请查看上方日志', 'error');
+      }
     } catch (err) {
       finish(`✗ ${err.message}`, 'error');
     } finally {
       state.busy = false;
     }
+  }
+
+  /* ---------------- 综合垃圾清理视图 ---------------- */
+
+  function cleanCategoryLabel(cat) {
+    switch (cat) {
+      case 'brew': return 'Homebrew';
+      case 'social': return '社交与办公';
+      case 'browser': return '浏览器缓存';
+      case 'system': return '系统与开发';
+      case 'downloads': return '下载文件夹';
+      default: return cat;
+    }
+  }
+
+  async function loadCleanScan(opts = {}) {
+    const { animateRemove = false } = opts;
+    const body = $('#clean-table-body');
+    const isInitial = !state.clean.loaded;
+    setListLoading(body, true, isInitial ? '正在扫描系统、浏览器、社交软件与下载缓存…' : '正在刷新垃圾清理列表…');
+    setStatus('正在扫描可清理缓存与孤立依赖…', 'busy');
+    try {
+      const data = await call('cleanScan');
+      const items = data.items || [];
+      state.clean.items = items;
+      state.clean.brewSkipped = data.brewSkipped || [];
+      state.clean.loaded = true;
+      state.clean.selected.clear();
+      state.clean.expanded.clear();
+      state.clean.children = {};
+      state.clean.childSelected = {};
+      for (const it of items) {
+        if (it.defaultChecked) state.clean.selected.add(it.id);
+      }
+      renderCleanView({ animateRemove });
+      setStatus(`扫描完成 · 安全可清 ${fmtBytes(data.totalSafeSize || 0)}`, 'ok');
+    } catch (err) {
+      if (!state.clean.items.length) {
+        body.innerHTML = `<div class="pip-loading">扫描失败：${esc(err.message)}</div>`;
+      } else {
+        toast(`扫描失败：${err.message}`);
+      }
+      setStatus('扫描失败', 'error');
+    } finally {
+      setListLoading(body, false);
+    }
+  }
+
+  function cleanParentCheckState(it) {
+    const kids = state.clean.children[it.id];
+    const selKids = state.clean.childSelected[it.id];
+    if (!kids || !kids.length || !selKids) {
+      return state.clean.selected.has(it.id) ? 'checked' : 'none';
+    }
+    const cnt = kids.filter((c) => selKids.has(c.id)).length;
+    if (cnt === 0) return 'none';
+    if (cnt === kids.length) return 'checked';
+    return 'indeterminate';
+  }
+
+  function cleanItemSelectedBytes(it) {
+    const kids = state.clean.children[it.id];
+    const selKids = state.clean.childSelected[it.id];
+    if (kids && selKids) {
+      return kids.filter((c) => selKids.has(c.id)).reduce((a, c) => a + Math.max(0, c.size || 0), 0);
+    }
+    return state.clean.selected.has(it.id) ? Math.max(0, it.size || 0) : 0;
+  }
+
+  async function toggleCleanExpand(id) {
+    if (state.clean.expanded.has(id)) {
+      state.clean.expanded.delete(id);
+      renderCleanView();
+      return;
+    }
+    state.clean.expanded.add(id);
+    if (!state.clean.children[id]) {
+      renderCleanView();
+      try {
+        const res = await call('cleanListChildren', { id });
+        const kids = res.children || [];
+        state.clean.children[id] = kids;
+        const parentChecked = state.clean.selected.has(id);
+        state.clean.childSelected[id] = new Set(parentChecked ? kids.map((c) => c.id) : []);
+      } catch (err) {
+        toast(`读取子目录失败：${err.message}`);
+        state.clean.expanded.delete(id);
+      }
+    }
+    renderCleanView();
+  }
+
+  function cleanFilteredItems() {
+    const q = (state.query || '').trim().toLowerCase();
+    return state.clean.items.filter((it) => {
+      if (state.clean.cat !== 'all' && it.category !== state.clean.cat) return false;
+      if (state.clean.cat === 'downloads' && state.clean.dlType !== 'all') {
+        if (state.clean.dlType === 'recommend') {
+          if (!it.recommended) return false;
+        } else if (it.subType !== state.clean.dlType) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      const kids = state.clean.children[it.id] || [];
+      return it.name.toLowerCase().includes(q)
+        || (it.detail || '').toLowerCase().includes(q)
+        || (it.path || '').toLowerCase().includes(q)
+        || kids.some((c) => c.name.toLowerCase().includes(q));
+    });
+  }
+
+  function renderCleanView(opts = {}) {
+    const dlBar = $('#clean-dl-bar');
+    if (dlBar) dlBar.hidden = state.clean.cat !== 'downloads';
+
+    const body = $('#clean-table-body');
+    const filtered = cleanFilteredItems();
+
+    const list = state.clean.sort.key === 'none'
+      ? filtered
+      : sortList(filtered, state.clean.sort, {
+          name: (it) => it.name,
+          size: (it) => it.size || 0,
+          date: (it) => it.modifiedAt || 0,
+        });
+
+    patchKeyedRows(body, list, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: '当前分类下没有可清理的缓存文件',
+      getKey: (it) => it.id,
+      getSig: (it) => {
+        const exp = state.clean.expanded.has(it.id) ? 1 : 0;
+        const kids = state.clean.children[it.id];
+        const selKids = state.clean.childSelected[it.id];
+        const kSig = kids ? `${kids.length}:${selKids ? selKids.size : 0}` : '';
+        return `${it.size}|${it.safety}|${cleanParentCheckState(it)}|${exp}|${kSig}|${state.clean.sort.key}:${state.clean.sort.dir}`;
+      },
+      buildRowHtml: (it) => {
+        const pState = cleanParentCheckState(it);
+        const chkCls = pState === 'checked' ? ' checked' : (pState === 'indeterminate' ? ' indeterminate' : '');
+        const safetyBadge = it.safety === 'safe'
+          ? '<span class="badge green">安全可清</span>'
+          : (it.recommended ? '<span class="badge blue">推荐清理</span>' : '<span class="badge orange">请核对</span>');
+        const subLine = it.path
+          ? `${it.detail} · ${it.path.replace(/^\/Users\/[^/]+/, '~')}`
+          : it.detail;
+        const canExpand = it.cleanKind === 'trash-dir';
+        const isExpanded = state.clean.expanded.has(it.id);
+
+        let childrenHtml = '';
+        if (canExpand && isExpanded) {
+          const rawKids = state.clean.children[it.id];
+          if (!rawKids) {
+            childrenHtml = '<div class="clean-children"><div class="clean-child-row"><div></div><div class="apps-meta">正在读取子文件…</div></div></div>';
+          } else if (!rawKids.length) {
+            childrenHtml = '<div class="clean-children"><div class="clean-child-row"><div></div><div class="apps-meta">该目录为空</div></div></div>';
+          } else {
+            const sortedKids = state.clean.sort.key === 'none'
+              ? rawKids
+              : sortList(rawKids, state.clean.sort, {
+                  name: (c) => c.name,
+                  size: (c) => c.size || 0,
+                  date: (c) => c.modifiedAt || 0,
+                });
+            const selKids = state.clean.childSelected[it.id] || new Set();
+            childrenHtml = `<div class="clean-children">${sortedKids.map((c) => `
+              <div class="clean-child-row" data-clean-parent="${esc(it.id)}" data-clean-child="${esc(c.id)}">
+                <div class="clean-col-check">
+                  <div class="checkbox${selKids.has(c.id) ? ' checked' : ''}" data-clean-child-check="${esc(c.id)}" data-clean-parent="${esc(it.id)}"></div>
+                </div>
+                <div class="apps-name-wrap">
+                  <div class="apps-name" title="${esc(c.path)}">${esc(c.name)}</div>
+                </div>
+                <div><span class="badge gray">${c.isDir ? '子目录' : '文件'}</span></div>
+                <div class="clean-size">${fmtBytes(c.size)}</div>
+                <div class="clean-date">${fmtDate(c.modifiedAt)}</div>
+                <div></div>
+                <div class="clean-ops">
+                  <button class="pip-op-btn" data-clean-reveal="${esc(c.path)}" title="在访达中显示">定位</button>
+                </div>
+              </div>
+            `).join('')}</div>`;
+          }
+        }
+
+        return `
+          <div class="clean-row-wrap" data-clean-wrap="${esc(it.id)}">
+            <div class="clean-row" data-clean-id="${esc(it.id)}">
+              <div class="clean-col-check">
+                <div class="checkbox${chkCls}" data-clean-check="${esc(it.id)}"></div>
+              </div>
+              <div class="apps-name-wrap">
+                <div class="apps-name" title="${esc(it.name)}">${esc(it.name)}</div>
+                <div class="apps-meta" title="${esc(subLine)}">${esc(subLine)}</div>
+              </div>
+              <div><span class="badge gray">${cleanCategoryLabel(it.category)}</span></div>
+              <div class="clean-size">${fmtBytes(it.size)}</div>
+              <div class="clean-date">${fmtDate(it.modifiedAt)}</div>
+              <div>${safetyBadge}</div>
+              <div class="clean-ops">
+                ${canExpand ? `<button class="clean-expand-btn" data-clean-expand="${esc(it.id)}" title="${isExpanded ? '收起明细' : '展开勾选子文件'}">${isExpanded ? '▾' : '▸'}</button>` : ''}
+                ${it.path ? `<button class="pip-op-btn" data-clean-reveal="${esc(it.path)}" title="在访达中显示">定位</button>` : ''}
+              </div>
+            </div>
+            ${childrenHtml}
+          </div>`;
+      },
+    });
+
+    updateCleanSelectionUI();
+  }
+
+  function collectCleanTargets() {
+    const targets = [];
+    for (const it of state.clean.items) {
+      const pState = cleanParentCheckState(it);
+      if (pState === 'none') continue;
+      if (pState === 'indeterminate') {
+        const kids = state.clean.children[it.id] || [];
+        const selKids = state.clean.childSelected[it.id] || new Set();
+        const picked = kids.filter((c) => selKids.has(c.id));
+        if (picked.length) {
+          targets.push({
+            id: it.id,
+            category: it.category,
+            childPaths: picked.map((c) => c.path),
+            label: `${it.name}（已选 ${picked.length} 项）`,
+            detail: picked.map((c) => c.name).slice(0, 4).join('、') + (picked.length > 4 ? ' 等' : ''),
+            size: picked.reduce((a, c) => a + Math.max(0, c.size || 0), 0),
+          });
+        }
+      } else {
+        targets.push({
+          id: it.id,
+          category: it.category,
+          childPaths: null,
+          label: it.name,
+          detail: it.path ? it.path.replace(/^\/Users\/[^/]+/, '~') : it.detail,
+          size: Math.max(0, it.size || 0),
+        });
+      }
+    }
+    return targets;
+  }
+
+  function updateCleanSelectionUI() {
+    let count = 0;
+    let bytes = 0;
+    for (const it of state.clean.items) {
+      const pState = cleanParentCheckState(it);
+      if (pState === 'none') continue;
+      count += 1;
+      bytes += cleanItemSelectedBytes(it);
+    }
+    const runBtn = $('#clean-run');
+    if (runBtn) {
+      runBtn.disabled = count === 0;
+      runBtn.textContent = count > 0 ? `清理选中 (${count} · ${fmtBytes(bytes)})` : '清理选中';
+    }
+    const sub = $('#clean-sub');
+    if (sub && state.clean.loaded) {
+      const skipNote = state.clean.brewSkipped.length
+        ? ` · 已保护基础组件 ${state.clean.brewSkipped.slice(0, 4).join('、')}`
+        : '';
+      sub.textContent = `共发现 ${state.clean.items.length} 项 · 已选 ${count} 项（预计释放 ${fmtBytes(bytes)}，点右侧 ▸ 可展开勾选具体文件）${skipNote}`;
+    }
+  }
+
+  async function executeCleanView() {
+    if (state.busy) return;
+    const chosen = collectCleanTargets();
+    if (!chosen.length) return;
+    const totalBytes = chosen.reduce((acc, it) => acc + Math.max(0, it.size || 0), 0);
+
+    showModal({
+      title: '确认清理选中项',
+      sub: `共 ${chosen.length} 项，预计释放 ${fmtBytes(totalBytes)}`,
+      body: `
+        <div class="notice info">本地缓存与下载文件将安全移至废纸篓；Homebrew 孤立依赖将按依赖拓扑顺序逐个卸载。</div>
+        <div class="apps-checklist" style="margin-top:10px;max-height:200px">
+          ${chosen.map((it) => `
+            <div class="apps-check-item" style="cursor:default">
+              <div class="apps-item-main">
+                <div class="apps-item-top">
+                  <span class="apps-item-label">${esc(it.label)}</span>
+                  <span class="apps-item-size">${fmtBytes(it.size)}</span>
+                </div>
+                <div class="apps-item-path mono">${esc(it.detail)}</div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn danger" id="modal-confirm">开始清理</button>`,
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', async () => {
+      state.busy = true;
+      closeModal();
+      showModal({
+        title: '正在清理',
+        sub: `共 ${chosen.length} 项`,
+        body: '<div class="log-view" id="log-view"></div>',
+        actions: '<button class="btn ghost" id="modal-close-log" disabled>执行中…</button>',
+        dismissible: false,
+      });
+      const logView = $('#log-view');
+      const append = (text, cls) => {
+        const line = document.createElement('div');
+        line.className = 'log-line' + (cls ? ` ${cls}` : '');
+        line.textContent = text;
+        logView.appendChild(line);
+        logView.scrollTop = logView.scrollHeight;
+      };
+      const finishBtn = $('#modal-close-log');
+
+      try {
+        const payloadItems = chosen.map((t) => (
+          t.childPaths ? { id: t.id, childPaths: t.childPaths } : { id: t.id }
+        ));
+        const res = await call('cleanExecute', { items: payloadItems }, (payload) => {
+          if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
+        });
+        const hasBrew = chosen.some((it) => it.category === 'brew');
+        if (res && res.code === 0) {
+          append('✓ 清理完成', 'ok');
+          setStatus('垃圾清理完成', 'ok');
+          finishBtn.disabled = false;
+          finishBtn.textContent = '完成';
+          finishBtn.addEventListener('click', closeModal);
+          setTimeout(async () => {
+            closeModal();
+            await loadCleanScan({ animateRemove: true });
+            if (hasBrew) { try { await scan({ animateRemove: true }); } catch (_) {} }
+          }, 500);
+        } else {
+          append('✗ 部分项目清理失败，请查看上方日志', 'err');
+          setStatus('部分清理失败', 'error');
+          finishBtn.disabled = false;
+          finishBtn.textContent = '关闭';
+          finishBtn.addEventListener('click', closeModal);
+        }
+      } catch (err) {
+        append(`✗ ${err.message}`, 'err');
+        setStatus('清理失败', 'error');
+        finishBtn.disabled = false;
+        finishBtn.textContent = '关闭';
+        finishBtn.addEventListener('click', closeModal);
+      } finally {
+        state.busy = false;
+      }
+    });
   }
 
   /* ---------------- 事件 ---------------- */
@@ -2149,6 +2814,8 @@
       $('#search-clear').hidden = !state.query;
       if (state.view === 'cluster') renderClusters();
       else if (state.view === 'apps') renderDesktopApps();
+      else if (state.view === 'clean') renderCleanView();
+      else if (state.view === 'docker') renderDockerView();
       else renderTable();
     });
 
@@ -2158,6 +2825,8 @@
       $('#search-clear').hidden = true;
       if (state.view === 'cluster') renderClusters();
       else if (state.view === 'apps') renderDesktopApps();
+      else if (state.view === 'clean') renderCleanView();
+      else if (state.view === 'docker') renderDockerView();
       else renderTable();
     });
 
@@ -2185,23 +2854,21 @@
         if (state.view === 'npm') await refreshNpm();
         else if (state.view === 'pip') await refreshPip();
         else if (state.view === 'apps') await loadDesktopApps({ label: '正在刷新应用列表…' });
+        else if (state.view === 'clean') await loadCleanScan();
+        else if (state.view === 'docker') await loadDockerOverview();
         else await scan();
       } catch (e) { toast(e.message); }
     });
 
-    $('#table-head').addEventListener('click', (e) => {
-      const cell = e.target.closest('.sortable');
-      if (!cell) return;
-      const key = cell.dataset.sort;
-      if (state.sort.key === key) {
-        state.sort.dir = state.sort.dir === 'asc' ? 'desc' : 'asc';
-      } else {
-        state.sort = { key, dir: key === 'name' ? 'asc' : 'desc' };
-      }
-      $$('#table-head .sortable').forEach((el) => el.classList.remove('sorted-asc', 'sorted-desc'));
-      cell.classList.add(`sorted-${state.sort.dir}`);
-      renderTable();
-    });
+    bindTableSort('#table-head', () => state.sort, (s) => { state.sort = s; }, () => renderTable());
+    bindTableSort('#apps-table-head', () => state.apps.sort, (s) => { state.apps.sort = s; }, () => renderDesktopApps());
+    bindTableSort('#pip-table-head', () => state.pip.sort, (s) => { state.pip.sort = s; }, () => renderPipTable());
+    bindTableSort('#npm-npx-head', () => state.npm.npxSort, (s) => { state.npm.npxSort = s; }, () => renderNpmOverview());
+    bindTableSort('#npm-data-head', () => state.npm.dataSort, (s) => { state.npm.dataSort = s; }, () => renderNpmData());
+    bindTableSort('#clean-table-head', () => state.clean.sort, (s) => { state.clean.sort = s; }, () => renderCleanView());
+    bindTableSort('#docker-images-head', () => state.docker.imgSort, (s) => { state.docker.imgSort = s; }, () => renderDockerView());
+    bindTableSort('#docker-containers-head', () => state.docker.ctrSort, (s) => { state.docker.ctrSort = s; }, () => renderDockerView());
+    bindTableSort('#docker-volumes-head', () => state.docker.volSort, (s) => { state.docker.volSort = s; }, () => renderDockerView());
 
     $('#table-body').addEventListener('click', (e) => {
       const check = e.target.closest('.checkbox');
@@ -2244,7 +2911,116 @@
       }
     });
 
-    $('#btn-cleanup').addEventListener('click', openCleanup);
+    $('#clean-brew-modal').addEventListener('click', openCleanup);
+
+    $('#clean-cats').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      state.clean.cat = btn.dataset.cleanCat;
+      $$('#clean-cats button').forEach((b) => b.classList.toggle('active', b === btn));
+      renderCleanView();
+    });
+    $('#clean-dl-types').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      state.clean.dlType = btn.dataset.dlType;
+      $$('#clean-dl-types button').forEach((b) => b.classList.toggle('active', b === btn));
+      renderCleanView();
+    });
+    $('#clean-dl-sel-filtered').addEventListener('click', () => {
+      for (const it of cleanFilteredItems()) {
+        state.clean.selected.add(it.id);
+        if (state.clean.children[it.id]) {
+          state.clean.childSelected[it.id] = new Set(state.clean.children[it.id].map((c) => c.id));
+        }
+      }
+      renderCleanView();
+    });
+    $('#clean-dl-unsel-filtered').addEventListener('click', () => {
+      for (const it of cleanFilteredItems()) {
+        state.clean.selected.delete(it.id);
+        if (state.clean.children[it.id]) {
+          state.clean.childSelected[it.id] = new Set();
+        }
+      }
+      renderCleanView();
+    });
+    $('#clean-sel-safe').addEventListener('click', () => {
+      state.clean.selected.clear();
+      state.clean.childSelected = {};
+      for (const it of state.clean.items) {
+        const safe = it.safety === 'safe';
+        if (safe) state.clean.selected.add(it.id);
+        if (state.clean.children[it.id]) {
+          state.clean.childSelected[it.id] = new Set(safe ? state.clean.children[it.id].map((c) => c.id) : []);
+        }
+      }
+      renderCleanView();
+    });
+    $('#clean-sel-none').addEventListener('click', () => {
+      state.clean.selected.clear();
+      for (const id of Object.keys(state.clean.children)) {
+        state.clean.childSelected[id] = new Set();
+      }
+      renderCleanView();
+    });
+    $('#clean-run').addEventListener('click', executeCleanView);
+    $('#clean-table-body').addEventListener('click', (e) => {
+      const rev = e.target.closest('[data-clean-reveal]');
+      if (rev) { call('reveal', { path: rev.dataset.cleanReveal }); return; }
+
+      const exp = e.target.closest('[data-clean-expand]');
+      if (exp) { toggleCleanExpand(exp.dataset.cleanExpand); return; }
+
+      const childRow = e.target.closest('.clean-child-row');
+      if (childRow) {
+        const parentId = childRow.dataset.cleanParent;
+        const childId = childRow.dataset.cleanChild;
+        if (!parentId || !childId) return;
+        const set = state.clean.childSelected[parentId] || (state.clean.childSelected[parentId] = new Set());
+        if (set.has(childId)) set.delete(childId);
+        else set.add(childId);
+        const kids = state.clean.children[parentId] || [];
+        if (kids.length && set.size === kids.length) state.clean.selected.add(parentId);
+        else state.clean.selected.delete(parentId);
+        renderCleanView();
+        return;
+      }
+
+      const chk = e.target.closest('[data-clean-check]');
+      const row = e.target.closest('.clean-row');
+      const id = chk ? chk.dataset.cleanCheck : (row ? row.dataset.cleanId : null);
+      if (!id) return;
+      const it = state.clean.items.find((x) => x.id === id);
+      const nextChecked = it ? cleanParentCheckState(it) !== 'checked' : !state.clean.selected.has(id);
+      if (nextChecked) state.clean.selected.add(id);
+      else state.clean.selected.delete(id);
+      if (state.clean.children[id]) {
+        state.clean.childSelected[id] = new Set(nextChecked ? state.clean.children[id].map((c) => c.id) : []);
+      }
+      renderCleanView();
+    });
+
+    $('#docker-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      state.docker.tab = btn.dataset.dockerTab;
+      $$('#docker-tabs button').forEach((b) => b.classList.toggle('active', b === btn));
+      $('#docker-images-pane').hidden = state.docker.tab !== 'images';
+      $('#docker-containers-pane').hidden = state.docker.tab !== 'containers';
+      $('#docker-volumes-pane').hidden = state.docker.tab !== 'volumes';
+    });
+    $('#docker-start-app').addEventListener('click', async () => {
+      await call('dockerStartApp');
+      toast('正在启动 Docker Desktop，请稍后点右上角刷新');
+    });
+    $('#docker-prune-builder').addEventListener('click', () => runDockerConfirmAction('builderPrune', '', ''));
+    $('#docker-prune-system').addEventListener('click', () => runDockerConfirmAction('systemPrune', '', ''));
+    $('#docker-view').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-docker-op]');
+      if (!btn) return;
+      runDockerConfirmAction(btn.dataset.dockerOp, btn.dataset.dockerTarget, btn.dataset.dockerLabel);
+    });
 
     $('#pip-envs').addEventListener('click', (e) => {
       const item = e.target.closest('.pip-env-item');
@@ -2308,17 +3084,19 @@
     $('#list-view').hidden = view !== 'list';
     $('#cluster-view').hidden = view !== 'cluster';
     $('#apps-view').hidden = view !== 'apps';
+    $('#clean-view').hidden = view !== 'clean';
+    $('#docker-view').hidden = view !== 'docker';
     $('#pip-view').hidden = view !== 'pip';
     $('#npm-view').hidden = view !== 'npm';
 
-    // 左侧筛选菜单只在「按包」视图生效；簇/桌面应用视图保留搜索
+    // 左侧筛选菜单只在「按包」视图生效；簇/桌面应用/清理/Docker 视图保留搜索
     const navAvailable = view === 'list';
     $('#sidebar').classList.toggle('nav-dimmed', !navAvailable);
     const tip = navAvailable ? '' : '筛选只在「按包」视图生效，点击返回软件列表';
     $('#nav').title = tip;
     $('#nav-space').title = tip;
 
-    const searchAvailable = view === 'list' || view === 'cluster' || view === 'apps';
+    const searchAvailable = view === 'list' || view === 'cluster' || view === 'apps' || view === 'clean' || view === 'docker';
     const searchInput = $('#search');
     searchInput.disabled = !searchAvailable;
     searchInput.closest('.search-box').classList.toggle('search-disabled', !searchAvailable);
@@ -2327,6 +3105,12 @@
 
     if (view === 'apps' && !state.apps.loaded) {
       loadDesktopApps();
+    }
+    if (view === 'clean' && !state.clean.loaded) {
+      loadCleanScan();
+    }
+    if (view === 'docker' && !state.docker.loaded) {
+      loadDockerOverview();
     }
     if (view === 'pip' && !state.pip.envs.length) {
       loadPipEnvironments();

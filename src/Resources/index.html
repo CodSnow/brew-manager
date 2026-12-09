@@ -60,12 +60,6 @@
     <div class="sidebar-footer">
       <div class="meta-line"><span>Homebrew</span><span id="meta-version">—</span></div>
       <div class="meta-line"><span>安装前缀</span><span id="meta-prefix" class="mono">—</span></div>
-      <button class="cleanup-entry" id="btn-cleanup">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/>
-        </svg>
-        <span>清理缓存与孤立依赖</span>
-      </button>
       <div class="app-version-box">
         <div class="app-version-label">Brew Manager</div>
         <div class="app-version-value" id="app-version" title="v—">v—</div>
@@ -88,6 +82,8 @@
         <button data-view="list" class="active">按包</button>
         <button data-view="cluster">按依赖簇</button>
         <button data-view="apps">桌面应用</button>
+        <button data-view="clean">垃圾清理</button>
+        <button data-view="docker">Docker</button>
         <button data-view="pip">Python 包</button>
         <button data-view="npm">npm 缓存</button>
       </div>
@@ -130,7 +126,7 @@
           <div class="col-check"></div>
           <div class="col-name sortable" data-sort="name">名称</div>
           <div class="col-version">版本</div>
-          <div class="col-size sortable" data-sort="size">占用</div>
+          <div class="col-size sortable sorted-desc" data-sort="size">占用</div>
           <div class="col-date sortable" data-sort="date">安装时间</div>
           <div class="col-origin">来源</div>
           <div class="col-status">状态</div>
@@ -175,10 +171,10 @@
               <div class="stat-foot">仅 npx/下载缓存，不动全局</div>
             </div>
           </div>
-          <div class="npm-table-head">
-            <div class="npm-col-pkg">工具包</div>
-            <div class="npm-col-size">占用</div>
-            <div class="npm-col-time">最后使用</div>
+          <div class="npm-table-head" id="npm-npx-head">
+            <div class="npm-col-pkg sortable" data-sort="name">工具包</div>
+            <div class="npm-col-size sortable sorted-desc" data-sort="size">占用</div>
+            <div class="npm-col-time sortable" data-sort="time">最后使用</div>
             <div class="npm-col-hash">缓存标识</div>
             <div class="npm-col-ops">操作</div>
           </div>
@@ -186,10 +182,10 @@
         </div>
         <div id="npm-data-view" hidden>
           <div class="cluster-hint">项目内工具生成的数据目录，删除后可由工具重新生成（如 gitnexus 重新 analyze 重建索引）。</div>
-          <div class="npm-table-head">
-            <div class="npm-col-pkg">项目</div>
-            <div class="npm-col-size">占用</div>
-            <div class="npm-col-time">索引时间</div>
+          <div class="npm-table-head" id="npm-data-head">
+            <div class="npm-col-pkg sortable" data-sort="name">项目</div>
+            <div class="npm-col-size sortable sorted-desc" data-sort="size">占用</div>
+            <div class="npm-col-time sortable" data-sort="time">索引时间</div>
             <div class="npm-col-hash">数据目录</div>
             <div class="npm-col-ops">操作</div>
           </div>
@@ -207,15 +203,142 @@
             <button class="btn ghost" id="apps-check">检查更新</button>
           </div>
         </div>
-        <div class="apps-table-head">
-          <div class="apps-col-name">应用</div>
+        <div class="apps-table-head" id="apps-table-head">
+          <div class="apps-col-name sortable sorted-asc" data-sort="name">应用</div>
           <div class="apps-col-ver">版本</div>
-          <div class="apps-col-size">占用</div>
+          <div class="apps-col-size sortable" data-sort="size">占用</div>
+          <div class="apps-col-date sortable" data-sort="date">最近使用 / 安装</div>
           <div class="apps-col-src">来源</div>
           <div class="apps-col-status">状态</div>
           <div class="apps-col-ops">操作</div>
         </div>
         <div class="apps-table-body" id="apps-table-body"></div>
+      </div>
+
+      <div id="clean-view" hidden>
+        <div class="apps-toolbar">
+          <div class="apps-head">
+            <div class="apps-title">垃圾清理与缓存管理</div>
+            <div class="apps-sub" id="clean-sub">扫描系统缓存、浏览器缓存、社交办公软件（微信/QQ/钉钉/企业微信）、下载目录及 Homebrew 孤立依赖</div>
+          </div>
+          <div class="clean-actions">
+            <button class="btn ghost" id="clean-brew-modal">Brew 缓存与孤立依赖</button>
+            <button class="btn ghost" id="clean-sel-safe">仅选安全项</button>
+            <button class="btn ghost" id="clean-sel-none">全不选</button>
+            <button class="btn danger" id="clean-run" disabled>清理选中</button>
+          </div>
+        </div>
+        <div class="clean-cats" id="clean-cats">
+          <button data-clean-cat="all" class="active">全部</button>
+          <button data-clean-cat="brew">Homebrew</button>
+          <button data-clean-cat="social">微信 / QQ / 钉钉 / 企业微信</button>
+          <button data-clean-cat="browser">浏览器缓存</button>
+          <button data-clean-cat="system">系统与开发</button>
+          <button data-clean-cat="downloads">下载文件夹</button>
+        </div>
+        <div class="clean-dl-bar" id="clean-dl-bar" hidden>
+          <div class="clean-dl-types" id="clean-dl-types">
+            <button data-dl-type="all" class="active">全部文件</button>
+            <button data-dl-type="recommend">推荐清理</button>
+            <button data-dl-type="installer">安装包</button>
+            <button data-dl-type="archive">压缩包</button>
+            <button data-dl-type="media">媒体</button>
+            <button data-dl-type="document">文档</button>
+            <button data-dl-type="folder">文件夹</button>
+            <button data-dl-type="other">其他</button>
+          </div>
+          <div class="clean-dl-ops">
+            <button class="apps-link-btn" id="clean-dl-sel-filtered">全选当前筛选</button>
+            <button class="apps-link-btn" id="clean-dl-unsel-filtered">取消当前筛选</button>
+          </div>
+        </div>
+        <div class="clean-table-head" id="clean-table-head">
+          <div class="clean-col-check"></div>
+          <div class="clean-col-name sortable" data-sort="name">清理项</div>
+          <div class="clean-col-cat">分类</div>
+          <div class="clean-col-size sortable" data-sort="size">占用</div>
+          <div class="clean-col-date sortable" data-sort="date">修改时间</div>
+          <div class="clean-col-safety">建议</div>
+          <div class="clean-col-ops">操作</div>
+        </div>
+        <div class="clean-table-body" id="clean-table-body"></div>
+      </div>
+
+      <div id="docker-view" hidden>
+        <div class="npm-summary" id="docker-summary">
+          <div class="npm-card">
+            <div class="stat-label">镜像 (Images)</div>
+            <div class="stat-value" id="docker-images-size">—</div>
+            <div class="stat-foot" id="docker-images-foot">—</div>
+          </div>
+          <div class="npm-card">
+            <div class="stat-label">容器 (Containers)</div>
+            <div class="stat-value" id="docker-containers-size">—</div>
+            <div class="stat-foot" id="docker-containers-foot">—</div>
+          </div>
+          <div class="npm-card">
+            <div class="stat-label">构建缓存 (Build Cache)</div>
+            <div class="stat-value" id="docker-build-size">—</div>
+            <div class="stat-foot" id="docker-build-foot">—</div>
+          </div>
+          <div class="npm-card">
+            <div class="stat-label">快捷清理</div>
+            <div class="docker-quick-ops">
+              <button class="btn ghost npm-action-btn" id="docker-prune-builder">清构建缓存</button>
+              <button class="btn danger npm-action-btn" id="docker-prune-system">一键清理</button>
+            </div>
+            <div class="stat-foot" id="docker-vm-foot">—</div>
+          </div>
+        </div>
+
+        <div id="docker-offline" class="docker-offline" hidden>
+          <div class="docker-offline-title" id="docker-offline-title">Docker 服务未运行</div>
+          <div class="docker-offline-sub" id="docker-offline-sub">请先启动 Docker Desktop 后再查看和清理镜像、容器与构建缓存。</div>
+          <button class="btn primary" id="docker-start-app" hidden>启动 Docker Desktop</button>
+        </div>
+
+        <div id="docker-active">
+          <div class="npm-filters" id="docker-tabs">
+            <button data-docker-tab="images" class="active">镜像</button>
+            <button data-docker-tab="containers">容器</button>
+            <button data-docker-tab="volumes">数据卷</button>
+          </div>
+
+          <div id="docker-images-pane">
+            <div class="docker-table-head" id="docker-images-head">
+              <div class="sortable" data-sort="name">镜像仓库 / 标签</div>
+              <div>镜像 ID</div>
+              <div class="sortable sorted-desc" data-sort="size">占用</div>
+              <div>创建时间</div>
+              <div>状态</div>
+              <div style="text-align:right">操作</div>
+            </div>
+            <div class="docker-table-body" id="docker-images-body"></div>
+          </div>
+
+          <div id="docker-containers-pane" hidden>
+            <div class="docker-table-head" id="docker-containers-head">
+              <div class="sortable" data-sort="name">容器名称 / 镜像</div>
+              <div>容器 ID</div>
+              <div class="sortable sorted-desc" data-sort="size">占用</div>
+              <div>运行状态</div>
+              <div>状态</div>
+              <div style="text-align:right">操作</div>
+            </div>
+            <div class="docker-table-body" id="docker-containers-body"></div>
+          </div>
+
+          <div id="docker-volumes-pane" hidden>
+            <div class="docker-table-head docker-vol-head" id="docker-volumes-head">
+              <div class="sortable" data-sort="name">数据卷名称</div>
+              <div>驱动</div>
+              <div class="sortable sorted-desc" data-sort="size">占用</div>
+              <div>引用</div>
+              <div style="text-align:right">操作</div>
+            </div>
+            <div class="docker-table-body" id="docker-volumes-body"></div>
+          </div>
+        </div>
       </div>
 
       <div id="pip-view" hidden>
@@ -229,10 +352,10 @@
               </div>
               <button class="btn ghost" id="pip-check" disabled>检查更新</button>
             </div>
-            <div class="pip-table-head">
-              <div class="pip-col-name">包名</div>
+            <div class="pip-table-head" id="pip-table-head">
+              <div class="pip-col-name sortable sorted-asc" data-sort="name">包名</div>
               <div class="pip-col-ver">当前版本</div>
-              <div class="pip-col-size">占用</div>
+              <div class="pip-col-size sortable" data-sort="size">占用</div>
               <div class="pip-col-src">来源</div>
               <div class="pip-col-status">状态</div>
               <div class="pip-col-ops">操作</div>
