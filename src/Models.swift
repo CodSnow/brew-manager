@@ -256,6 +256,8 @@ struct CleanCategoryItem: Codable {
     var subType: String             // 下载文件夹子类型："installer" | "archive" | "media" | "document" | "folder" | "other" | ""
     var recommended: Bool           // 是否推荐清理（如安装包/压缩包）
     var modifiedAt: Double?         // 修改时间戳
+    var appId: String?              // 所属应用标识（用于按应用分组）
+    var appName: String?            // 所属应用展示名（如 "QQ"、"微信 (WeChat)"）
 }
 
 /// 垃圾清理子项（应用缓存目录内的具体文件或子目录）

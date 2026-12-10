@@ -12,7 +12,7 @@
     pip: { envs: [], current: null, packages: [], loaded: false, checking: false, sort: { key: 'name', dir: 'asc' } },
     npm: { overview: null, data: [], loaded: false, tab: 'npx', npxSort: { key: 'size', dir: 'desc' }, dataSort: { key: 'size', dir: 'desc' } },
     apps: { list: [], loaded: false, checking: false, hasMas: false, sort: { key: 'name', dir: 'asc' } },
-    clean: { items: [], selected: new Set(), expanded: new Set(), children: {}, childSelected: {}, cat: 'all', dlType: 'all', loaded: false, sort: { key: 'none', dir: 'desc' }, brewSkipped: [] },
+    clean: { items: [], selected: new Set(), expanded: new Set(), appExpanded: new Set(), children: {}, childSelected: {}, cat: 'all', dlType: 'all', loaded: false, sort: { key: 'none', dir: 'desc' }, brewSkipped: [] },
     docker: { overview: null, loaded: false, tab: 'images', imgSort: { key: 'size', dir: 'desc' }, ctrSort: { key: 'size', dir: 'desc' }, volSort: { key: 'size', dir: 'desc' } },
     filter: 'all',
     query: '',
@@ -2456,7 +2456,8 @@
   function cleanCategoryLabel(cat) {
     switch (cat) {
       case 'brew': return 'Homebrew';
-      case 'social': return '社交与办公';
+      case 'apps':
+      case 'social': return '应用缓存';
       case 'browser': return '浏览器缓存';
       case 'system': return '系统与开发';
       case 'downloads': return '下载文件夹';
@@ -2468,7 +2469,7 @@
     const { animateRemove = false } = opts;
     const body = $('#clean-table-body');
     const isInitial = !state.clean.loaded;
-    setListLoading(body, true, isInitial ? '正在扫描系统、浏览器、社交软件与下载缓存…' : '正在刷新垃圾清理列表…');
+    setListLoading(body, true, isInitial ? '正在扫描所有应用、浏览器、系统与下载缓存…' : '正在刷新垃圾清理列表…');
     setStatus('正在扫描可清理缓存与孤立依赖…', 'busy');
     try {
       const data = await call('cleanScan');
@@ -2478,6 +2479,7 @@
       state.clean.loaded = true;
       state.clean.selected.clear();
       state.clean.expanded.clear();
+      state.clean.appExpanded.clear();
       state.clean.children = {};
       state.clean.childSelected = {};
       for (const it of items) {
@@ -2555,10 +2557,205 @@
       if (!q) return true;
       const kids = state.clean.children[it.id] || [];
       return it.name.toLowerCase().includes(q)
+        || (it.appName || '').toLowerCase().includes(q)
+        || (it.appId || '').toLowerCase().includes(q)
         || (it.detail || '').toLowerCase().includes(q)
         || (it.path || '').toLowerCase().includes(q)
         || kids.some((c) => c.name.toLowerCase().includes(q));
     });
+  }
+
+  function cleanAppCheckState(appItems) {
+    let checkedCnt = 0;
+    let anySelected = false;
+    for (const it of appItems) {
+      const st = cleanParentCheckState(it);
+      if (st === 'checked') {
+        checkedCnt += 1;
+        anySelected = true;
+      } else if (st === 'indeterminate') {
+        anySelected = true;
+      }
+    }
+    if (!anySelected) return 'none';
+    if (checkedCnt === appItems.length) return 'checked';
+    return 'indeterminate';
+  }
+
+  function buildCleanDisplayEntries(filtered) {
+    const entries = [];
+    const groupsByApp = new Map();
+    for (const it of filtered) {
+      if (it.appId && it.appName) {
+        let g = groupsByApp.get(it.appId);
+        if (!g) {
+          g = {
+            kind: 'app',
+            key: `app:${it.appId}`,
+            appId: it.appId,
+            appName: it.appName,
+            category: it.category,
+            items: [],
+            name: it.appName,
+            size: 0,
+            date: 0,
+          };
+          groupsByApp.set(it.appId, g);
+          entries.push(g);
+        }
+        g.items.push(it);
+        g.size += Math.max(0, it.size || 0);
+        g.date = Math.max(g.date, it.modifiedAt || 0);
+      } else {
+        entries.push({
+          kind: 'item',
+          key: it.id,
+          item: it,
+          name: it.name,
+          size: Math.max(0, it.size || 0),
+          date: it.modifiedAt || 0,
+        });
+      }
+    }
+    return state.clean.sort.key === 'none'
+      ? entries
+      : sortList(entries, state.clean.sort, {
+          name: (e) => e.name,
+          size: (e) => e.size,
+          date: (e) => e.date,
+        });
+  }
+
+  function buildCleanItemRowHtml(it) {
+    const pState = cleanParentCheckState(it);
+    const chkCls = pState === 'checked' ? ' checked' : (pState === 'indeterminate' ? ' indeterminate' : '');
+    const safetyBadge = it.safety === 'safe'
+      ? '<span class="badge green">安全可清</span>'
+      : (it.recommended ? '<span class="badge blue">推荐清理</span>' : '<span class="badge orange">请核对</span>');
+    const subLine = it.path
+      ? `${it.detail} · ${it.path.replace(/^\/Users\/[^/]+/, '~')}`
+      : it.detail;
+    const canExpand = it.cleanKind === 'trash-dir';
+    const isExpanded = state.clean.expanded.has(it.id);
+
+    let childrenHtml = '';
+    if (canExpand && isExpanded) {
+      const rawKids = state.clean.children[it.id];
+      if (!rawKids) {
+        childrenHtml = '<div class="clean-children"><div class="clean-child-row"><div></div><div class="apps-meta">正在读取子文件…</div></div></div>';
+      } else if (!rawKids.length) {
+        childrenHtml = '<div class="clean-children"><div class="clean-child-row"><div></div><div class="apps-meta">该目录为空</div></div></div>';
+      } else {
+        const sortedKids = state.clean.sort.key === 'none'
+          ? rawKids
+          : sortList(rawKids, state.clean.sort, {
+              name: (c) => c.name,
+              size: (c) => c.size || 0,
+              date: (c) => c.modifiedAt || 0,
+            });
+        const selKids = state.clean.childSelected[it.id] || new Set();
+        childrenHtml = `<div class="clean-children">${sortedKids.map((c) => `
+          <div class="clean-child-row" data-clean-parent="${esc(it.id)}" data-clean-child="${esc(c.id)}">
+            <div class="clean-col-check">
+              <div class="checkbox${selKids.has(c.id) ? ' checked' : ''}" data-clean-child-check="${esc(c.id)}" data-clean-parent="${esc(it.id)}"></div>
+            </div>
+            <div class="apps-name-wrap">
+              <div class="apps-name" title="${esc(c.path)}">${esc(c.name)}</div>
+            </div>
+            <div><span class="badge gray">${c.isDir ? '子目录' : '文件'}</span></div>
+            <div class="clean-size">${fmtBytes(c.size)}</div>
+            <div class="clean-date">${fmtDate(c.modifiedAt)}</div>
+            <div></div>
+            <div class="clean-ops">
+              <button class="pip-op-btn" data-clean-reveal="${esc(c.path)}" title="在访达中显示">定位</button>
+            </div>
+          </div>
+        `).join('')}</div>`;
+      }
+    }
+
+    return `
+      <div class="clean-row-wrap" data-clean-wrap="${esc(it.id)}">
+        <div class="clean-row" data-clean-id="${esc(it.id)}">
+          <div class="clean-col-check">
+            <div class="checkbox${chkCls}" data-clean-check="${esc(it.id)}"></div>
+          </div>
+          <div class="apps-name-wrap">
+            <div class="apps-name" title="${esc(it.name)}">${esc(it.name)}</div>
+            <div class="apps-meta" title="${esc(subLine)}">${esc(subLine)}</div>
+          </div>
+          <div><span class="badge gray">${cleanCategoryLabel(it.category)}</span></div>
+          <div class="clean-size">${fmtBytes(it.size)}</div>
+          <div class="clean-date">${fmtDate(it.modifiedAt)}</div>
+          <div>${safetyBadge}</div>
+          <div class="clean-ops">
+            ${canExpand ? `<button class="clean-expand-btn" data-clean-expand="${esc(it.id)}" title="${isExpanded ? '收起明细' : '展开勾选子文件'}">${isExpanded ? '▾' : '▸'}</button>` : ''}
+            ${it.path ? `<button class="pip-op-btn" data-clean-reveal="${esc(it.path)}" title="在访达中显示">定位</button>` : ''}
+          </div>
+        </div>
+        ${childrenHtml}
+      </div>`;
+  }
+
+  function buildCleanAppGroupHtml(group, isExpanded) {
+    const chkState = cleanAppCheckState(group.items);
+    const chkCls = chkState === 'checked' ? ' checked' : (chkState === 'indeterminate' ? ' indeterminate' : '');
+    let selCount = 0;
+    let selBytes = 0;
+    let hasSafe = false;
+    let hasCaution = false;
+    for (const it of group.items) {
+      if (it.safety === 'safe') hasSafe = true;
+      else hasCaution = true;
+      if (cleanParentCheckState(it) !== 'none') {
+        selCount += 1;
+        selBytes += cleanItemSelectedBytes(it);
+      }
+    }
+    const safetyBadge = hasSafe && hasCaution
+      ? '<span class="badge orange">含需核对</span>'
+      : (hasSafe ? '<span class="badge green">安全可清</span>' : '<span class="badge orange">请核对</span>');
+    const isSysLogs = group.appId === 'group:sys-logs';
+    const unitLabel = isSysLogs ? '个应用日志' : '项缓存';
+    const metaText = selCount > 0
+      ? `共 ${group.items.length} ${unitLabel} · 已选 ${selCount} 项（${fmtBytes(selBytes)}）`
+      : (isSysLogs
+        ? `共 ${group.items.length} 个应用日志 · 点击展开勾选具体应用`
+        : `共 ${group.items.length} 项缓存 · 点击展开逐项勾选`);
+
+    let itemsHtml = '';
+    if (isExpanded) {
+      const sortedItems = state.clean.sort.key === 'none'
+        ? group.items
+        : sortList(group.items, state.clean.sort, {
+            name: (it) => it.name,
+            size: (it) => it.size || 0,
+            date: (it) => it.modifiedAt || 0,
+          });
+      itemsHtml = `<div class="clean-app-items">${sortedItems.map(buildCleanItemRowHtml).join('')}</div>`;
+    }
+
+    return `
+      <div class="clean-app-wrap" data-clean-app="${esc(group.appId)}">
+        <div class="clean-row clean-app-row" data-clean-app-row="${esc(group.appId)}">
+          <div class="clean-col-check">
+            <div class="checkbox${chkCls}" data-clean-app-check="${esc(group.appId)}"></div>
+          </div>
+          <div class="apps-name-wrap">
+            <div class="apps-name" title="${esc(group.appName)}">${esc(group.appName)}</div>
+            <div class="apps-meta">${esc(metaText)}</div>
+          </div>
+          <div><span class="badge gray">${cleanCategoryLabel(group.category)}</span></div>
+          <div class="clean-size">${fmtBytes(group.size)}</div>
+          <div class="clean-date">${fmtDate(group.date || null)}</div>
+          <div>${safetyBadge}</div>
+          <div class="clean-ops">
+            <button class="clean-expand-btn" data-clean-app-expand="${esc(group.appId)}" title="${isExpanded ? '收起应用缓存列表' : '展开应用缓存列表'}">${isExpanded ? '▾' : '▸'}</button>
+            <button class="clean-app-clean-btn" data-clean-app-run="${esc(group.appId)}" title="仅清理该应用缓存">清理</button>
+          </div>
+        </div>
+        ${itemsHtml}
+      </div>`;
   }
 
   function renderCleanView(opts = {}) {
@@ -2567,104 +2764,47 @@
 
     const body = $('#clean-table-body');
     const filtered = cleanFilteredItems();
+    const entries = buildCleanDisplayEntries(filtered);
+    const hasQuery = Boolean((state.query || '').trim());
 
-    const list = state.clean.sort.key === 'none'
-      ? filtered
-      : sortList(filtered, state.clean.sort, {
-          name: (it) => it.name,
-          size: (it) => it.size || 0,
-          date: (it) => it.modifiedAt || 0,
-        });
-
-    patchKeyedRows(body, list, {
+    patchKeyedRows(body, entries, {
       animateRemove: !!opts.animateRemove,
       emptyHtml: '当前分类下没有可清理的缓存文件',
-      getKey: (it) => it.id,
-      getSig: (it) => {
+      getKey: (e) => e.key,
+      getSig: (e) => {
+        if (e.kind === 'app') {
+          const exp = (hasQuery || state.clean.appExpanded.has(e.appId)) ? 1 : 0;
+          const itemSigs = e.items.map((it) => {
+            const kExp = state.clean.expanded.has(it.id) ? 1 : 0;
+            const kids = state.clean.children[it.id];
+            const selKids = state.clean.childSelected[it.id];
+            const kSig = kids ? `${kids.length}:${selKids ? selKids.size : 0}` : '';
+            return `${it.id}:${cleanParentCheckState(it)}:${kExp}:${kSig}`;
+          }).join(',');
+          return `app|${exp}|${e.size}|${state.clean.sort.key}:${state.clean.sort.dir}|${itemSigs}`;
+        }
+        const it = e.item;
         const exp = state.clean.expanded.has(it.id) ? 1 : 0;
         const kids = state.clean.children[it.id];
         const selKids = state.clean.childSelected[it.id];
         const kSig = kids ? `${kids.length}:${selKids ? selKids.size : 0}` : '';
         return `${it.size}|${it.safety}|${cleanParentCheckState(it)}|${exp}|${kSig}|${state.clean.sort.key}:${state.clean.sort.dir}`;
       },
-      buildRowHtml: (it) => {
-        const pState = cleanParentCheckState(it);
-        const chkCls = pState === 'checked' ? ' checked' : (pState === 'indeterminate' ? ' indeterminate' : '');
-        const safetyBadge = it.safety === 'safe'
-          ? '<span class="badge green">安全可清</span>'
-          : (it.recommended ? '<span class="badge blue">推荐清理</span>' : '<span class="badge orange">请核对</span>');
-        const subLine = it.path
-          ? `${it.detail} · ${it.path.replace(/^\/Users\/[^/]+/, '~')}`
-          : it.detail;
-        const canExpand = it.cleanKind === 'trash-dir';
-        const isExpanded = state.clean.expanded.has(it.id);
-
-        let childrenHtml = '';
-        if (canExpand && isExpanded) {
-          const rawKids = state.clean.children[it.id];
-          if (!rawKids) {
-            childrenHtml = '<div class="clean-children"><div class="clean-child-row"><div></div><div class="apps-meta">正在读取子文件…</div></div></div>';
-          } else if (!rawKids.length) {
-            childrenHtml = '<div class="clean-children"><div class="clean-child-row"><div></div><div class="apps-meta">该目录为空</div></div></div>';
-          } else {
-            const sortedKids = state.clean.sort.key === 'none'
-              ? rawKids
-              : sortList(rawKids, state.clean.sort, {
-                  name: (c) => c.name,
-                  size: (c) => c.size || 0,
-                  date: (c) => c.modifiedAt || 0,
-                });
-            const selKids = state.clean.childSelected[it.id] || new Set();
-            childrenHtml = `<div class="clean-children">${sortedKids.map((c) => `
-              <div class="clean-child-row" data-clean-parent="${esc(it.id)}" data-clean-child="${esc(c.id)}">
-                <div class="clean-col-check">
-                  <div class="checkbox${selKids.has(c.id) ? ' checked' : ''}" data-clean-child-check="${esc(c.id)}" data-clean-parent="${esc(it.id)}"></div>
-                </div>
-                <div class="apps-name-wrap">
-                  <div class="apps-name" title="${esc(c.path)}">${esc(c.name)}</div>
-                </div>
-                <div><span class="badge gray">${c.isDir ? '子目录' : '文件'}</span></div>
-                <div class="clean-size">${fmtBytes(c.size)}</div>
-                <div class="clean-date">${fmtDate(c.modifiedAt)}</div>
-                <div></div>
-                <div class="clean-ops">
-                  <button class="pip-op-btn" data-clean-reveal="${esc(c.path)}" title="在访达中显示">定位</button>
-                </div>
-              </div>
-            `).join('')}</div>`;
-          }
+      buildRowHtml: (e) => {
+        if (e.kind === 'app') {
+          const isExpanded = hasQuery || state.clean.appExpanded.has(e.appId);
+          return buildCleanAppGroupHtml(e, isExpanded);
         }
-
-        return `
-          <div class="clean-row-wrap" data-clean-wrap="${esc(it.id)}">
-            <div class="clean-row" data-clean-id="${esc(it.id)}">
-              <div class="clean-col-check">
-                <div class="checkbox${chkCls}" data-clean-check="${esc(it.id)}"></div>
-              </div>
-              <div class="apps-name-wrap">
-                <div class="apps-name" title="${esc(it.name)}">${esc(it.name)}</div>
-                <div class="apps-meta" title="${esc(subLine)}">${esc(subLine)}</div>
-              </div>
-              <div><span class="badge gray">${cleanCategoryLabel(it.category)}</span></div>
-              <div class="clean-size">${fmtBytes(it.size)}</div>
-              <div class="clean-date">${fmtDate(it.modifiedAt)}</div>
-              <div>${safetyBadge}</div>
-              <div class="clean-ops">
-                ${canExpand ? `<button class="clean-expand-btn" data-clean-expand="${esc(it.id)}" title="${isExpanded ? '收起明细' : '展开勾选子文件'}">${isExpanded ? '▾' : '▸'}</button>` : ''}
-                ${it.path ? `<button class="pip-op-btn" data-clean-reveal="${esc(it.path)}" title="在访达中显示">定位</button>` : ''}
-              </div>
-            </div>
-            ${childrenHtml}
-          </div>`;
+        return buildCleanItemRowHtml(e.item);
       },
     });
 
     updateCleanSelectionUI();
   }
 
-  function collectCleanTargets() {
+  function collectCleanTargets(sourceItems = state.clean.items) {
     const targets = [];
-    for (const it of state.clean.items) {
+    for (const it of sourceItems) {
       const pState = cleanParentCheckState(it);
       if (pState === 'none') continue;
       if (pState === 'indeterminate') {
@@ -2695,6 +2835,32 @@
     return targets;
   }
 
+  function executeCleanForApp(appId) {
+    const appItems = state.clean.items.filter((it) => it.appId === appId);
+    if (!appItems.length) return;
+    let chosen = collectCleanTargets(appItems);
+    if (!chosen.length) {
+      if (appId === 'group:sys-logs') {
+        state.clean.appExpanded.add(appId);
+        renderCleanView();
+        toast('请先展开并勾选需要清理的应用日志');
+        return;
+      }
+      const safeItems = appItems.filter((it) => it.safety === 'safe');
+      const fallback = safeItems.length ? safeItems : appItems;
+      for (const it of fallback) {
+        state.clean.selected.add(it.id);
+        if (state.clean.children[it.id]) {
+          state.clean.childSelected[it.id] = new Set(state.clean.children[it.id].map((c) => c.id));
+        }
+      }
+      renderCleanView();
+      chosen = collectCleanTargets(appItems);
+    }
+    const appName = appItems[0].appName || appId;
+    executeCleanView(chosen, appId === 'group:sys-logs' ? `清理应用日志：${appName}` : `清理应用缓存：${appName}`);
+  }
+
   function updateCleanSelectionUI() {
     let count = 0;
     let bytes = 0;
@@ -2718,14 +2884,14 @@
     }
   }
 
-  async function executeCleanView() {
+  async function executeCleanView(chosenOverride = null, modalTitle = '确认清理选中项') {
     if (state.busy) return;
-    const chosen = collectCleanTargets();
+    const chosen = Array.isArray(chosenOverride) ? chosenOverride : collectCleanTargets();
     if (!chosen.length) return;
     const totalBytes = chosen.reduce((acc, it) => acc + Math.max(0, it.size || 0), 0);
 
     showModal({
-      title: '确认清理选中项',
+      title: modalTitle,
       sub: `共 ${chosen.length} 项，预计释放 ${fmtBytes(totalBytes)}`,
       body: `
         <div class="notice info">本地缓存与下载文件将安全移至废纸篓；Homebrew 孤立依赖将按依赖拓扑顺序逐个卸载。</div>
@@ -2964,8 +3130,38 @@
       }
       renderCleanView();
     });
-    $('#clean-run').addEventListener('click', executeCleanView);
+    $('#clean-run').addEventListener('click', () => executeCleanView());
     $('#clean-table-body').addEventListener('click', (e) => {
+      const appRun = e.target.closest('[data-clean-app-run]');
+      if (appRun) { executeCleanForApp(appRun.dataset.cleanAppRun); return; }
+
+      const appChk = e.target.closest('[data-clean-app-check]');
+      if (appChk) {
+        const appId = appChk.dataset.cleanAppCheck;
+        const appItems = state.clean.items.filter((x) => x.appId === appId);
+        const nextChecked = cleanAppCheckState(appItems) !== 'checked';
+        for (const it of appItems) {
+          if (nextChecked) state.clean.selected.add(it.id);
+          else state.clean.selected.delete(it.id);
+          if (state.clean.children[it.id]) {
+            state.clean.childSelected[it.id] = new Set(nextChecked ? state.clean.children[it.id].map((c) => c.id) : []);
+          }
+        }
+        renderCleanView();
+        return;
+      }
+
+      const appExp = e.target.closest('[data-clean-app-expand]');
+      const appRow = e.target.closest('.clean-app-row');
+      if (appExp || appRow) {
+        const appId = appExp ? appExp.dataset.cleanAppExpand : appRow.dataset.cleanAppRow;
+        if (!appId) return;
+        if (state.clean.appExpanded.has(appId)) state.clean.appExpanded.delete(appId);
+        else state.clean.appExpanded.add(appId);
+        renderCleanView();
+        return;
+      }
+
       const rev = e.target.closest('[data-clean-reveal]');
       if (rev) { call('reveal', { path: rev.dataset.cleanReveal }); return; }
 

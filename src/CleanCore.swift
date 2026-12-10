@@ -22,6 +22,8 @@ final class CleanCore {
         var brewSkipped: [String] = []
         var coveredPaths = Set<String>()
 
+        let installedApps = discoverInstalledApps(home: home)
+
         func addDirItem(
             id: String,
             category: String,
@@ -29,13 +31,18 @@ final class CleanCore {
             detail: String,
             path: String,
             safety: String = "safe",
-            defaultChecked: Bool = true
+            defaultChecked: Bool = true,
+            appId: String? = nil,
+            appName: String? = nil,
+            minSize: Int64 = 1
         ) {
             let cleanPath = URL(fileURLWithPath: path).standardizedFileURL.path
+            let lowerPath = cleanPath.lowercased()
+            guard !coveredPaths.contains(lowerPath) else { return }
             guard fm.fileExists(atPath: cleanPath) else { return }
             let size = Scanner.directorySize(cleanPath)
-            guard size > 0 else { return }
-            coveredPaths.insert(cleanPath.lowercased())
+            guard size >= minSize else { return }
+            coveredPaths.insert(lowerPath)
             items.append(CleanCategoryItem(
                 id: id,
                 category: category,
@@ -49,7 +56,9 @@ final class CleanCore {
                 extraFormulae: [],
                 subType: "",
                 recommended: false,
-                modifiedAt: itemModifiedAt(cleanPath)
+                modifiedAt: itemModifiedAt(cleanPath),
+                appId: appId,
+                appName: appName
             ))
         }
 
@@ -76,7 +85,9 @@ final class CleanCore {
                     extraFormulae: [],
                     subType: "",
                     recommended: true,
-                    modifiedAt: nil
+                    modifiedAt: nil,
+                    appId: nil,
+                    appName: nil
                 ))
             }
             if totalBrewCache > reclaimable {
@@ -93,7 +104,9 @@ final class CleanCore {
                     extraFormulae: [],
                     subType: "",
                     recommended: false,
-                    modifiedAt: itemModifiedAt(core.cacheDir)
+                    modifiedAt: itemModifiedAt(core.cacheDir),
+                    appId: nil,
+                    appName: nil
                 ))
             }
             if !preview.autoremoveFormulae.isEmpty {
@@ -111,19 +124,21 @@ final class CleanCore {
                     extraFormulae: preview.autoremoveFormulae,
                     subType: "",
                     recommended: true,
-                    modifiedAt: nil
+                    modifiedAt: nil,
+                    appId: nil,
+                    appName: nil
                 ))
             }
         }
 
         // 2. 浏览器缓存（仅限 Caches，绝不触碰书签/密码/历史记录/Cookies）
-        let browserSpecs: [(id: String, name: String, path: String)] = [
-            ("browser:chrome", "Google Chrome 缓存", "\(userLib)/Caches/Google/Chrome"),
-            ("browser:safari-container", "Safari 网页缓存", "\(userLib)/Containers/com.apple.Safari/Data/Library/Caches"),
-            ("browser:safari", "Safari 系统缓存", "\(userLib)/Caches/com.apple.Safari"),
-            ("browser:edge", "Microsoft Edge 缓存", "\(userLib)/Caches/Microsoft Edge"),
-            ("browser:arc", "Arc 浏览器缓存", "\(userLib)/Caches/company.thebrowser.Browser"),
-            ("browser:firefox", "Firefox 缓存", "\(userLib)/Caches/Firefox")
+        let browserSpecs: [(id: String, appId: String, appName: String, name: String, path: String)] = [
+            ("browser:chrome", "com.google.Chrome", "Google Chrome", "Google Chrome 缓存", "\(userLib)/Caches/Google/Chrome"),
+            ("browser:safari-container", "com.apple.Safari", "Safari 浏览器", "Safari 网页缓存", "\(userLib)/Containers/com.apple.Safari/Data/Library/Caches"),
+            ("browser:safari", "com.apple.Safari", "Safari 浏览器", "Safari 系统缓存", "\(userLib)/Caches/com.apple.Safari"),
+            ("browser:edge", "com.microsoft.edgemac", "Microsoft Edge", "Microsoft Edge 缓存", "\(userLib)/Caches/Microsoft Edge"),
+            ("browser:arc", "company.thebrowser.Browser", "Arc", "Arc 浏览器缓存", "\(userLib)/Caches/company.thebrowser.Browser"),
+            ("browser:firefox", "org.mozilla.firefox", "Firefox", "Firefox 缓存", "\(userLib)/Caches/Firefox")
         ]
         for b in browserSpecs {
             addDirItem(
@@ -131,48 +146,77 @@ final class CleanCore {
                 category: "browser",
                 name: b.name,
                 detail: "仅清理网页与图片缓存，不影响书签、密码与登录态",
-                path: b.path
+                path: b.path,
+                appId: b.appId,
+                appName: b.appName
             )
         }
 
-        // 3. 常见社交与办公软件缓存（仅清理 Caches / Temp，绝不触碰聊天数据库与接收文件）
-        let socialSpecs: [(id: String, name: String, detail: String, path: String)] = [
-            ("social:wechat-cache", "微信 (WeChat) 应用缓存", "仅清理缓存目录，保留聊天记录与接收文件", "\(userLib)/Containers/com.tencent.xinWeChat/Data/Library/Caches"),
-            ("social:wechat-tmp", "微信 (WeChat) 临时目录", "沙盒临时文件，安全可清", "\(userLib)/Containers/com.tencent.xinWeChat/Data/tmp"),
-            ("social:wecom-cache", "企业微信 (WeCom) 应用缓存", "仅清理缓存目录，保留会话与文档", "\(userLib)/Containers/com.tencent.WeWorkMac/Data/Library/Caches"),
-            ("social:wecom-lib", "企业微信 (WeCom) 媒体缓存", "本地图片/更新缓存", "\(userLib)/Caches/com.tencent.WeWorkMac"),
-            ("social:dingtalk-cache", "钉钉 (DingTalk) 应用缓存", "仅清理缓存目录，保留会话记录", "\(userLib)/Caches/com.alibaba.DingTalkMac"),
-            ("social:dingtalk-web", "钉钉 (DingTalk) 内核与网页缓存", "内置浏览器及资源缓存", "\(userLib)/Application Support/DingTalkMac/Caches"),
-            ("social:qq-cache", "QQ 应用缓存", "仅清理缓存目录，保留聊天记录与文件", "\(userLib)/Containers/com.tencent.qq/Data/Library/Caches"),
-            ("social:qq-lib", "QQ 本地缓存", "本地图片与临时缓存", "\(userLib)/Caches/com.tencent.qq"),
-            ("social:lark", "飞书 (Lark) 缓存", "仅清理本地缓存，保留会话数据", "\(userLib)/Caches/com.electron.lark"),
-            ("social:feishu", "飞书 (Feishu) 缓存", "仅清理本地缓存，保留会话数据", "\(userLib)/Caches/com.bytedance.feishu"),
-            ("social:meeting-c", "腾讯会议缓存", "会议音视频与资源缓存", "\(userLib)/Containers/com.tencent.meeting/Data/Library/Caches"),
-            ("social:meeting", "腾讯会议本地缓存", "应用本地缓存", "\(userLib)/Caches/com.tencent.meeting"),
-            ("social:baidunetdisk", "百度网盘缓存", "缩略图与界面缓存，不动已下载文件", "\(userLib)/Caches/com.baidu.BaiduNetdisk-mac")
+        // 3. 常见社交与办公软件缓存（归入 apps，按应用分组展示）
+        let socialSpecs: [(id: String, appId: String, appName: String, name: String, detail: String, path: String)] = [
+            ("social:wechat-cache", "com.tencent.xinwechat", "微信 (WeChat)", "微信 (WeChat) 应用缓存", "仅清理缓存目录，保留聊天记录与接收文件", "\(userLib)/Containers/com.tencent.xinWeChat/Data/Library/Caches"),
+            ("social:wechat-tmp", "com.tencent.xinwechat", "微信 (WeChat)", "微信 (WeChat) 临时目录", "沙盒临时文件，安全可清", "\(userLib)/Containers/com.tencent.xinWeChat/Data/tmp"),
+            ("social:wecom-cache", "com.tencent.weworkmac", "企业微信 (WeCom)", "企业微信 (WeCom) 应用缓存", "仅清理缓存目录，保留会话与文档", "\(userLib)/Containers/com.tencent.WeWorkMac/Data/Library/Caches"),
+            ("social:wecom-lib", "com.tencent.weworkmac", "企业微信 (WeCom)", "企业微信 (WeCom) 媒体缓存", "本地图片/更新缓存", "\(userLib)/Caches/com.tencent.WeWorkMac"),
+            ("social:dingtalk-cache", "com.alibaba.dingtalkmac", "钉钉 (DingTalk)", "钉钉 (DingTalk) 应用缓存", "仅清理缓存目录，保留会话记录", "\(userLib)/Caches/com.alibaba.DingTalkMac"),
+            ("social:dingtalk-web", "com.alibaba.dingtalkmac", "钉钉 (DingTalk)", "钉钉 (DingTalk) 内核与网页缓存", "内置浏览器及资源缓存", "\(userLib)/Application Support/DingTalkMac/Caches"),
+            ("social:qq-cache", "com.tencent.qq", "QQ", "QQ 应用缓存", "仅清理缓存目录，保留聊天记录与文件", "\(userLib)/Containers/com.tencent.qq/Data/Library/Caches"),
+            ("social:qq-lib", "com.tencent.qq", "QQ", "QQ 本地缓存", "本地图片与临时缓存", "\(userLib)/Caches/com.tencent.qq"),
+            ("social:lark", "com.bytedance.feishu", "飞书 (Feishu)", "飞书 (Lark) 缓存", "仅清理本地缓存，保留会话数据", "\(userLib)/Caches/com.electron.lark"),
+            ("social:feishu", "com.bytedance.feishu", "飞书 (Feishu)", "飞书 (Feishu) 缓存", "仅清理本地缓存，保留会话数据", "\(userLib)/Caches/com.bytedance.feishu"),
+            ("social:meeting-c", "com.tencent.meeting", "腾讯会议", "腾讯会议缓存", "会议音视频与资源缓存", "\(userLib)/Containers/com.tencent.meeting/Data/Library/Caches"),
+            ("social:meeting", "com.tencent.meeting", "腾讯会议", "腾讯会议本地缓存", "应用本地缓存", "\(userLib)/Caches/com.tencent.meeting"),
+            ("social:baidunetdisk", "com.baidu.baidunetdisk-mac", "百度网盘", "百度网盘缓存", "缩略图与界面缓存，不动已下载文件", "\(userLib)/Caches/com.baidu.BaiduNetdisk-mac")
         ]
         for s in socialSpecs {
             addDirItem(
                 id: s.id,
-                category: "social",
+                category: "apps",
                 name: s.name,
                 detail: s.detail,
-                path: s.path
+                path: s.path,
+                appId: s.appId,
+                appName: s.appName
             )
         }
 
         // 3.1 微信 / 企业微信 聊天记录与自动下载文件（需核对，默认不勾选，支持展开逐项勾选）
-        collectWeChatAndWeComData(home: home, userLib: userLib) { id, name, detail, path in
+        collectWeChatAndWeComData(home: home, userLib: userLib) { id, appId, appName, name, detail, path in
             addDirItem(
                 id: id,
-                category: "social",
+                category: "apps",
                 name: name,
                 detail: detail,
                 path: path,
                 safety: "caution",
-                defaultChecked: false
+                defaultChecked: false,
+                appId: appId,
+                appName: appName
             )
         }
+
+        // 3.2 扩展扫描所有应用垃圾缓存（Caches / Containers / Application Support 缓存子目录 / WebKit / Saved State）
+        coveredPaths.insert(core.cacheDir.lowercased())
+        coveredPaths.insert("\(userLib)/Caches/google".lowercased())
+        coveredPaths.insert("\(userLib)/Caches/pip".lowercased())
+        collectAllAppCaches(
+            userLib: userLib,
+            installedApps: installedApps,
+            add: { id, appId, appName, name, detail, path in
+                addDirItem(
+                    id: id,
+                    category: "apps",
+                    name: name,
+                    detail: detail,
+                    path: path,
+                    safety: "safe",
+                    defaultChecked: true,
+                    appId: appId,
+                    appName: appName,
+                    minSize: 100 * 1024
+                )
+            }
+        )
 
         // 4. 系统与开发缓存
         addDirItem(
@@ -189,40 +233,37 @@ final class CleanCore {
             detail: "Python pip 安装包本地缓存",
             path: "\(userLib)/Caches/pip"
         )
-        addDirItem(
-            id: "sys:logs",
-            category: "system",
-            name: "用户应用运行日志 (~/Library/Logs)",
-            detail: "历史运行与崩溃日志，安全可清",
-            path: "\(userLib)/Logs"
-        )
-
-        // 扫描 ~/Library/Caches 下尚未列出的大型第三方应用缓存（>= 5MB，跳过 com.apple.*、Homebrew 与已分类目录）
-        let cachesRoot = "\(userLib)/Caches"
-        coveredPaths.insert(core.cacheDir.lowercased())
-        coveredPaths.insert("\(cachesRoot)/google".lowercased())
-        if let entries = try? fm.contentsOfDirectory(atPath: cachesRoot) {
-            for entry in entries {
-                let lower = entry.lowercased()
-                if lower.hasPrefix(".") || lower.hasPrefix("com.apple.") || lower == "homebrew" { continue }
-                let full = URL(fileURLWithPath: (cachesRoot as NSString).appendingPathComponent(entry)).standardizedFileURL.path
-                if coveredPaths.contains(full.lowercased()) { continue }
-                let size = Scanner.directorySize(full)
-                guard size >= 5 * 1024 * 1024 else { continue }
+        // ~/Library/Logs：禁止直接删除整个 Logs 根目录，改为按具体应用/子项展开勾选
+        let logsRoot = "\(userLib)/Logs"
+        if let logEntries = try? fm.contentsOfDirectory(atPath: logsRoot) {
+            for entry in logEntries where !entry.hasPrefix(".") {
+                let full = URL(fileURLWithPath: (logsRoot as NSString).appendingPathComponent(entry)).standardizedFileURL.path
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: full, isDirectory: &isDir) else { continue }
+                let size = itemSize(full)
+                guard size > 0 else { continue }
+                let identity = resolveAppIdentity(for: entry, installed: installedApps)
+                let displayLabel = identity.appName.lowercased() == entry.lowercased()
+                    ? "\(entry) 日志"
+                    : "\(identity.appName) (\(entry)) 日志"
                 items.append(CleanCategoryItem(
-                    id: "sys:cache:\(entry)",
+                    id: "sys:log:\(entry)",
                     category: "system",
-                    name: "\(entry) 缓存",
-                    detail: "第三方应用本地缓存 (~/Library/Caches)",
+                    name: displayLabel,
+                    detail: isDir.boolValue
+                        ? "应用运行日志目录 (~/Library/Logs/\(entry))"
+                        : "运行日志文件 (~/Library/Logs/\(entry))",
                     path: full,
                     size: size,
                     safety: "safe",
-                    defaultChecked: true,
-                    cleanKind: "trash-dir",
+                    defaultChecked: false,
+                    cleanKind: isDir.boolValue ? "trash-dir" : "trash-file",
                     extraFormulae: [],
                     subType: "",
                     recommended: false,
-                    modifiedAt: itemModifiedAt(full)
+                    modifiedAt: itemModifiedAt(full),
+                    appId: "group:sys-logs",
+                    appName: "用户应用运行日志 (~/Library/Logs)"
                 ))
             }
         }
@@ -287,7 +328,9 @@ final class CleanCore {
                     extraFormulae: [],
                     subType: subType,
                     recommended: recommended,
-                    modifiedAt: itemModifiedAt(full)
+                    modifiedAt: itemModifiedAt(full),
+                    appId: nil,
+                    appName: nil
                 ))
             }
             items.append(contentsOf: dlCandidates)
@@ -447,8 +490,13 @@ final class CleanCore {
     private func collectWeChatAndWeComData(
         home: String,
         userLib: String,
-        add: (_ id: String, _ name: String, _ detail: String, _ path: String) -> Void
+        add: (_ id: String, _ appId: String, _ appName: String, _ name: String, _ detail: String, _ path: String) -> Void
     ) {
+        let wxId = "com.tencent.xinwechat"
+        let wxName = "微信 (WeChat)"
+        let wecomId = "com.tencent.weworkmac"
+        let wecomName = "企业微信 (WeCom)"
+
         // 微信 3.x 沙盒数据：.../com.tencent.xinWeChat/<ver>/<account>/...
         let wechatAppSup = "\(userLib)/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat"
         if let verDirs = try? fm.contentsOfDirectory(atPath: wechatAppSup) {
@@ -466,7 +514,7 @@ final class CleanCore {
                     for t in targets {
                         let p = (acctPath as NSString).appendingPathComponent(t.sub)
                         if fm.fileExists(atPath: p) {
-                            add("social:wx3:\(acct):\(t.sub)", t.name, t.detail, p)
+                            add("social:wx3:\(acct):\(t.sub)", wxId, wxName, t.name, t.detail, p)
                         }
                     }
                 }
@@ -489,7 +537,7 @@ final class CleanCore {
                 for t in targets {
                     let p = (acctPath as NSString).appendingPathComponent(t.sub)
                     if fm.fileExists(atPath: p) {
-                        add("social:wx4:\(acct):\(t.sub)", t.name, t.detail, p)
+                        add("social:wx4:\(acct):\(t.sub)", wxId, wxName, t.name, t.detail, p)
                     }
                 }
             }
@@ -512,7 +560,7 @@ final class CleanCore {
                 for t in targets {
                     let p = (profPath as NSString).appendingPathComponent(t.sub)
                     if fm.fileExists(atPath: p) {
-                        add("social:wecom:\(prof):\(t.sub)", t.name, t.detail, p)
+                        add("social:wecom:\(prof):\(t.sub)", wecomId, wecomName, t.name, t.detail, p)
                     }
                 }
             }
@@ -520,7 +568,204 @@ final class CleanCore {
 
         let wxworkDir = "\(userLib)/Containers/com.tencent.WeWorkMac/Data/Library/Application Support/WXWork"
         if fm.fileExists(atPath: wxworkDir) {
-            add("social:wecom:wxwork", "企业微信全局数据 (WXWork)", "⚠ 含企业微信全局配置与本地数据，请核对或展开勾选", wxworkDir)
+            add("social:wecom:wxwork", wecomId, wecomName, "企业微信全局数据 (WXWork)", "⚠ 含企业微信全局配置与本地数据，请核对或展开勾选", wxworkDir)
+        }
+    }
+
+    // MARK: - 全应用垃圾缓存发现与分组归属
+
+    private struct InstalledAppIndex {
+        var byBundleId: [String: (id: String, name: String)]
+        var byNormName: [String: (id: String, name: String)]
+    }
+
+    private static let knownAppNames: [String: (id: String, name: String)] = [
+        "com.tencent.xinwechat": ("com.tencent.xinwechat", "微信 (WeChat)"),
+        "com.tencent.weworkmac": ("com.tencent.weworkmac", "企业微信 (WeCom)"),
+        "com.alibaba.dingtalkmac": ("com.alibaba.dingtalkmac", "钉钉 (DingTalk)"),
+        "dingtalkmac": ("com.alibaba.dingtalkmac", "钉钉 (DingTalk)"),
+        "com.tencent.qq": ("com.tencent.qq", "QQ"),
+        "com.electron.lark": ("com.bytedance.feishu", "飞书 (Feishu)"),
+        "com.bytedance.feishu": ("com.bytedance.feishu", "飞书 (Feishu)"),
+        "com.tencent.meeting": ("com.tencent.meeting", "腾讯会议"),
+        "com.baidu.baidunetdisk-mac": ("com.baidu.baidunetdisk-mac", "百度网盘"),
+        "com.google.chrome": ("com.google.Chrome", "Google Chrome"),
+        "com.apple.safari": ("com.apple.Safari", "Safari 浏览器"),
+        "com.microsoft.edgemac": ("com.microsoft.edgemac", "Microsoft Edge"),
+        "company.thebrowser.browser": ("company.thebrowser.Browser", "Arc"),
+        "org.mozilla.firefox": ("org.mozilla.firefox", "Firefox"),
+        "com.microsoft.vscode": ("com.microsoft.VSCode", "Visual Studio Code"),
+        "code": ("com.microsoft.VSCode", "Visual Studio Code"),
+        "com.todesktop.230313mzl4w4u92": ("com.todesktop.230313mzl4w4u92", "Cursor"),
+        "cursor": ("com.todesktop.230313mzl4w4u92", "Cursor")
+    ]
+
+    private static let safeAppSupportCacheSubdirs: [String] = [
+        "Cache",
+        "Caches",
+        "GPUCache",
+        "Code Cache",
+        "DawnCache",
+        "DawnGraphiteCache",
+        "DawnWebGPUCache",
+        "ShaderCache",
+        "CachedData",
+        "CacheStorage",
+        "Service Worker/CacheStorage",
+        "WebStorage",
+        "logs",
+        "Crashpad/completed",
+        "Crashpad/pending"
+    ]
+
+    private static func normalizeAppToken(_ raw: String) -> String {
+        raw.lowercased()
+            .replacingOccurrences(of: ".app", with: "")
+            .replacingOccurrences(of: ".savedstate", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+    }
+
+    private func discoverInstalledApps(home: String) -> InstalledAppIndex {
+        var byBundleId = Self.knownAppNames
+        var byNormName: [String: (id: String, name: String)] = [:]
+        for (_, v) in Self.knownAppNames {
+            byNormName[Self.normalizeAppToken(v.name)] = v
+        }
+
+        let appRoots = [
+            "/Applications",
+            "\(home)/Applications",
+            "/Applications/Utilities"
+        ]
+        for root in appRoots {
+            guard let entries = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for entry in entries where entry.hasSuffix(".app") {
+                let appPath = (root as NSString).appendingPathComponent(entry)
+                let plistPath = (appPath as NSString).appendingPathComponent("Contents/Info.plist")
+                guard let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
+                      let bid = dict["CFBundleIdentifier"] as? String,
+                      !bid.isEmpty else { continue }
+                let lowerBid = bid.lowercased()
+                if lowerBid.hasPrefix("com.apple.") && lowerBid != "com.apple.safari" { continue }
+
+                let rawName = (dict["CFBundleDisplayName"] as? String)
+                    ?? (dict["CFBundleName"] as? String)
+                    ?? String(entry.dropLast(4))
+                let displayName = Self.knownAppNames[lowerBid]?.name ?? rawName
+                let canonicalId = Self.knownAppNames[lowerBid]?.id ?? bid
+
+                byBundleId[lowerBid] = (canonicalId, displayName)
+                byNormName[Self.normalizeAppToken(rawName)] = (canonicalId, displayName)
+                byNormName[Self.normalizeAppToken(String(entry.dropLast(4)))] = (canonicalId, displayName)
+            }
+        }
+        return InstalledAppIndex(byBundleId: byBundleId, byNormName: byNormName)
+    }
+
+    private func resolveAppIdentity(for rawKey: String, installed: InstalledAppIndex) -> (appId: String, appName: String) {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if let hit = installed.byBundleId[lower] {
+            return (hit.id, hit.name)
+        }
+        let norm = Self.normalizeAppToken(trimmed)
+        if let hit = installed.byNormName[norm] {
+            return (hit.id, hit.name)
+        }
+        for (bid, info) in installed.byBundleId where lower.hasPrefix(bid + ".") {
+            return (info.id, info.name)
+        }
+        let fallbackName = trimmed.hasSuffix(".savedState") ? String(trimmed.dropLast(".savedState".count)) : trimmed
+        return (lower, fallbackName)
+    }
+
+    private func collectAllAppCaches(
+        userLib: String,
+        installedApps: InstalledAppIndex,
+        add: (_ id: String, _ appId: String, _ appName: String, _ name: String, _ detail: String, _ path: String) -> Void
+    ) {
+        // 1. ~/Library/Containers/<bundleId>/Data/Library/Caches 与 Data/tmp
+        let containersRoot = "\(userLib)/Containers"
+        if let containers = try? fm.contentsOfDirectory(atPath: containersRoot) {
+            for bid in containers {
+                let lower = bid.lowercased()
+                if lower.hasPrefix(".") || lower.hasPrefix("com.apple.") { continue }
+                let identity = resolveAppIdentity(for: bid, installed: installedApps)
+                let base = (containersRoot as NSString).appendingPathComponent(bid)
+                let cacheDir = "\(base)/Data/Library/Caches"
+                add("app:container-cache:\(bid)", identity.appId, identity.appName, "\(identity.appName) 沙盒缓存", "应用沙盒 Caches 目录，安全可清", cacheDir)
+                let tmpDir = "\(base)/Data/tmp"
+                add("app:container-tmp:\(bid)", identity.appId, identity.appName, "\(identity.appName) 沙盒临时目录", "应用沙盒 tmp 临时文件，安全可清", tmpDir)
+            }
+        }
+
+        // 2. ~/Library/Caches/<entry>
+        let cachesRoot = "\(userLib)/Caches"
+        if let entries = try? fm.contentsOfDirectory(atPath: cachesRoot) {
+            for entry in entries {
+                let lower = entry.lowercased()
+                if lower.hasPrefix(".") || lower.hasPrefix("com.apple.") || lower == "homebrew" || lower == "pip" { continue }
+                let full = (cachesRoot as NSString).appendingPathComponent(entry)
+                let identity = resolveAppIdentity(for: entry, installed: installedApps)
+                add("app:cache:\(entry)", identity.appId, identity.appName, "\(identity.appName) 本地缓存", "第三方应用本地缓存 (~/Library/Caches/\(entry))", full)
+            }
+        }
+
+        // 3. ~/Library/Application Support/<AppFolder>/<safeCacheSubdir>（仅扫描可再生缓存子目录，绝不动配置/数据库）
+        let appSupportRoot = "\(userLib)/Application Support"
+        let skipAppSupport: Set<String> = [
+            "apple", "crashreporter", "mobilesync", "clouddocs", "addressbook",
+            "callhistorydb", "dock", "knowledge", "syncservices", "icdd", "fileprovider"
+        ]
+        if let folders = try? fm.contentsOfDirectory(atPath: appSupportRoot) {
+            for folder in folders {
+                let lower = folder.lowercased()
+                if lower.hasPrefix(".") || lower.hasPrefix("com.apple.") || skipAppSupport.contains(lower) { continue }
+                let folderPath = (appSupportRoot as NSString).appendingPathComponent(folder)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: folderPath, isDirectory: &isDir), isDir.boolValue else { continue }
+                let identity = resolveAppIdentity(for: folder, installed: installedApps)
+                for sub in Self.safeAppSupportCacheSubdirs {
+                    let subPath = (folderPath as NSString).appendingPathComponent(sub)
+                    if fm.fileExists(atPath: subPath) {
+                        add(
+                            "app:appsup:\(folder):\(sub)",
+                            identity.appId,
+                            identity.appName,
+                            "\(identity.appName) \(sub)",
+                            "Application Support 可再生缓存目录 (\(folder)/\(sub))",
+                            subPath
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. ~/Library/WebKit/<bundleId>
+        let webkitRoot = "\(userLib)/WebKit"
+        if let entries = try? fm.contentsOfDirectory(atPath: webkitRoot) {
+            for entry in entries {
+                let lower = entry.lowercased()
+                if lower.hasPrefix(".") || lower.hasPrefix("com.apple.") { continue }
+                let full = (webkitRoot as NSString).appendingPathComponent(entry)
+                let identity = resolveAppIdentity(for: entry, installed: installedApps)
+                add("app:webkit:\(entry)", identity.appId, identity.appName, "\(identity.appName) WebKit 缓存", "内置网页渲染缓存 (~/Library/WebKit)", full)
+            }
+        }
+
+        // 5. ~/Library/Saved Application State/<bundleId>.savedState
+        let savedStateRoot = "\(userLib)/Saved Application State"
+        if let entries = try? fm.contentsOfDirectory(atPath: savedStateRoot) {
+            for entry in entries where entry.hasSuffix(".savedState") {
+                let lower = entry.lowercased()
+                if lower.hasPrefix(".") || lower.hasPrefix("com.apple.") { continue }
+                let full = (savedStateRoot as NSString).appendingPathComponent(entry)
+                let rawBid = String(entry.dropLast(".savedState".count))
+                let identity = resolveAppIdentity(for: rawBid, installed: installedApps)
+                add("app:savedstate:\(rawBid)", identity.appId, identity.appName, "\(identity.appName) 窗口状态缓存", "应用窗口恢复状态缓存，安全可清", full)
+            }
         }
     }
 
@@ -531,7 +776,7 @@ final class CleanCore {
 
         let allowedPrefixes = [
             "\(home)/Library/Caches/",
-            "\(home)/Library/Logs",
+            "\(home)/Library/Logs/",
             "\(home)/Library/Developer/Xcode/DerivedData",
             "\(home)/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches",
             "\(home)/Library/Containers/com.tencent.xinWeChat/Data/tmp",
@@ -546,6 +791,56 @@ final class CleanCore {
             "\(home)/Library/Application Support/DingTalkMac/Caches",
             "\(home)/Downloads/"
         ]
-        return allowedPrefixes.contains { clean == $0 || clean.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }
+        if allowedPrefixes.contains(where: { clean == $0 || clean.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }) {
+            return true
+        }
+
+        // 动态非 Apple 应用沙盒缓存 / tmp
+        let containersPrefix = "\(home)/Library/Containers/"
+        if clean.hasPrefix(containersPrefix) {
+            let rel = String(clean.dropFirst(containersPrefix.count))
+            let comps = rel.split(separator: "/", omittingEmptySubsequences: true)
+            if comps.count >= 3, !comps[0].lowercased().hasPrefix("com.apple.") {
+                let tail = comps.dropFirst().joined(separator: "/")
+                if tail == "Data/Library/Caches" || tail.hasPrefix("Data/Library/Caches/")
+                    || tail == "Data/tmp" || tail.hasPrefix("Data/tmp/") {
+                    return true
+                }
+            }
+        }
+
+        // 动态非 Apple 应用 WebKit / Saved Application State
+        let webkitPrefix = "\(home)/Library/WebKit/"
+        if clean.hasPrefix(webkitPrefix) {
+            let rel = String(clean.dropFirst(webkitPrefix.count))
+            if let first = rel.split(separator: "/").first, !first.lowercased().hasPrefix("com.apple.") {
+                return true
+            }
+        }
+
+        let savedPrefix = "\(home)/Library/Saved Application State/"
+        if clean.hasPrefix(savedPrefix) {
+            let rel = String(clean.dropFirst(savedPrefix.count))
+            if let first = rel.split(separator: "/").first,
+               first.hasSuffix(".savedState"),
+               !first.lowercased().hasPrefix("com.apple.") {
+                return true
+            }
+        }
+
+        // 动态 ~/Library/Application Support/<AppFolder>/<safeCacheSubdir>
+        let appSupPrefix = "\(home)/Library/Application Support/"
+        if clean.hasPrefix(appSupPrefix) {
+            let rel = String(clean.dropFirst(appSupPrefix.count))
+            let comps = rel.split(separator: "/", omittingEmptySubsequences: true)
+            if comps.count >= 2, !comps[0].lowercased().hasPrefix("com.apple.") {
+                let tail = comps.dropFirst().joined(separator: "/")
+                return Self.safeAppSupportCacheSubdirs.contains { sub in
+                    tail == sub || tail.hasPrefix(sub + "/")
+                }
+            }
+        }
+
+        return false
     }
 }
