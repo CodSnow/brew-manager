@@ -690,6 +690,11 @@ button {
   line-height: 1.5;
 }
 
+#npm-data-view .cluster-hint {
+  padding: 2px 16px 0;
+  margin-bottom: 10px;
+}
+
 .cluster-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));

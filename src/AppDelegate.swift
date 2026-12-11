@@ -638,11 +638,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let apps = DesktopAppCore.shared.scan(brewSnapshot: brewSnap, previousCache: prevCache)
-            self.desktopAppsCache = apps
-            self.resolve(id, [
-                "apps": Self.toJSONable(apps),
-                "hasMas": DesktopAppCore.shared.hasMasCLI() != nil
-            ])
+            let hasMas = DesktopAppCore.shared.hasMasCLI() != nil
+            DispatchQueue.main.async {
+                self.desktopAppsCache = apps
+                self.resolve(id, [
+                    "apps": Self.toJSONable(apps),
+                    "hasMas": hasMas
+                ])
+            }
         }
     }
 
@@ -659,17 +662,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                     self.stream(id, ["done": done, "total": total])
                 }
             }
-            var allSizes: [String: Int64] = [:]
-            for i in self.desktopAppsCache.indices {
-                let appId = self.desktopAppsCache[i].id
-                if let size = sizes[appId] {
-                    self.desktopAppsCache[i].size = size
+            DispatchQueue.main.async {
+                var allSizes: [String: Int64] = [:]
+                for i in self.desktopAppsCache.indices {
+                    let appId = self.desktopAppsCache[i].id
+                    if let size = sizes[appId] {
+                        self.desktopAppsCache[i].size = size
+                    }
+                    if self.desktopAppsCache[i].size >= 0 {
+                        allSizes[appId] = self.desktopAppsCache[i].size
+                    }
                 }
-                if self.desktopAppsCache[i].size >= 0 {
-                    allSizes[appId] = self.desktopAppsCache[i].size
-                }
+                self.resolve(id, ["sizes": allSizes])
             }
-            self.resolve(id, ["sizes": allSizes])
         }
     }
 
@@ -679,15 +684,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let self else { return }
             let updates = DesktopAppCore.shared.checkOutdated(apps: apps)
             let byId = Dictionary(uniqueKeysWithValues: updates.map { ($0.id, $0) })
-            for i in self.desktopAppsCache.indices {
-                let appId = self.desktopAppsCache[i].id
-                if let u = byId[appId] {
-                    self.desktopAppsCache[i].outdated = u.outdated
-                    self.desktopAppsCache[i].latestVersion = u.latestVersion
-                    self.desktopAppsCache[i].updateDownloadURL = u.updateDownloadURL
+            DispatchQueue.main.async {
+                for i in self.desktopAppsCache.indices {
+                    let appId = self.desktopAppsCache[i].id
+                    if let u = byId[appId] {
+                        self.desktopAppsCache[i].outdated = u.outdated
+                        self.desktopAppsCache[i].latestVersion = u.latestVersion
+                        self.desktopAppsCache[i].updateDownloadURL = u.updateDownloadURL
+                    }
                 }
+                self.resolve(id, ["updates": Self.toJSONable(updates)])
             }
-            self.resolve(id, ["updates": Self.toJSONable(updates)])
         }
     }
 

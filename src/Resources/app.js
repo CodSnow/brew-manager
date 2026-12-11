@@ -2482,9 +2482,6 @@
       state.clean.appExpanded.clear();
       state.clean.children = {};
       state.clean.childSelected = {};
-      for (const it of items) {
-        if (it.defaultChecked) state.clean.selected.add(it.id);
-      }
       renderCleanView({ animateRemove });
       setStatus(`扫描完成 · 安全可清 ${fmtBytes(data.totalSafeSize || 0)}`, 'ok');
     } catch (err) {
@@ -2629,9 +2626,17 @@
   function buildCleanItemRowHtml(it) {
     const pState = cleanParentCheckState(it);
     const chkCls = pState === 'checked' ? ' checked' : (pState === 'indeterminate' ? ' indeterminate' : '');
-    const safetyBadge = it.safety === 'safe'
-      ? '<span class="badge green">安全可清</span>'
-      : (it.recommended ? '<span class="badge blue">推荐清理</span>' : '<span class="badge orange">请核对</span>');
+    let safetyBadge;
+    if (it.isRunning) {
+      safetyBadge = '<span class="badge orange" title="该应用正在运行，建议关闭后再清理，已从一键推荐排除">运行中</span>';
+    } else if (it.recommended) {
+      safetyBadge = `<span class="badge blue" title="推荐指数 ${Math.round(it.score || 0)}/100">推荐清理</span>`;
+    } else if (it.safety === 'safe') {
+      const reason = it.skipReason || '安全可清';
+      safetyBadge = `<span class="badge green" title="${esc(reason)}">${esc(reason)}</span>`;
+    } else {
+      safetyBadge = `<span class="badge orange" title="${esc(it.skipReason || '请核对')}">请核对</span>`;
+    }
     const subLine = it.path
       ? `${it.detail} · ${it.path.replace(/^\/Users\/[^/]+/, '~')}`
       : it.detail;
@@ -2704,17 +2709,30 @@
     let selBytes = 0;
     let hasSafe = false;
     let hasCaution = false;
+    let hasRunning = false;
+    let hasRecommended = false;
     for (const it of group.items) {
       if (it.safety === 'safe') hasSafe = true;
       else hasCaution = true;
+      if (it.isRunning) hasRunning = true;
+      if (it.recommended) hasRecommended = true;
       if (cleanParentCheckState(it) !== 'none') {
         selCount += 1;
         selBytes += cleanItemSelectedBytes(it);
       }
     }
-    const safetyBadge = hasSafe && hasCaution
-      ? '<span class="badge orange">含需核对</span>'
-      : (hasSafe ? '<span class="badge green">安全可清</span>' : '<span class="badge orange">请核对</span>');
+    let safetyBadge;
+    if (hasRunning) {
+      safetyBadge = '<span class="badge orange" title="应用运行中，已从一键推荐排除">运行中</span>';
+    } else if (hasSafe && hasCaution) {
+      safetyBadge = '<span class="badge orange">含需核对</span>';
+    } else if (hasRecommended) {
+      safetyBadge = '<span class="badge blue">推荐清理</span>';
+    } else if (hasSafe) {
+      safetyBadge = '<span class="badge green">安全可清</span>';
+    } else {
+      safetyBadge = '<span class="badge orange">请核对</span>';
+    }
     const isSysLogs = group.appId === 'group:sys-logs';
     const unitLabel = isSysLogs ? '个应用日志' : '项缓存';
     const metaText = selCount > 0
@@ -3114,11 +3132,12 @@
     $('#clean-sel-safe').addEventListener('click', () => {
       state.clean.selected.clear();
       state.clean.childSelected = {};
-      for (const it of state.clean.items) {
-        const safe = it.safety === 'safe';
-        if (safe) state.clean.selected.add(it.id);
+      const pool = state.clean.cat === 'all' ? state.clean.items : cleanFilteredItems();
+      for (const it of pool) {
+        const rec = !!it.recommended;
+        if (rec) state.clean.selected.add(it.id);
         if (state.clean.children[it.id]) {
-          state.clean.childSelected[it.id] = new Set(safe ? state.clean.children[it.id].map((c) => c.id) : []);
+          state.clean.childSelected[it.id] = new Set(rec ? state.clean.children[it.id].map((c) => c.id) : []);
         }
       }
       renderCleanView();

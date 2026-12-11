@@ -23,6 +23,7 @@ final class CleanCore {
         var coveredPaths = Set<String>()
 
         let installedApps = discoverInstalledApps(home: home)
+        let runningBundleIds = collectRunningBundleIds()
 
         func addDirItem(
             id: String,
@@ -39,7 +40,7 @@ final class CleanCore {
             let cleanPath = URL(fileURLWithPath: path).standardizedFileURL.path
             let lowerPath = cleanPath.lowercased()
             guard !coveredPaths.contains(lowerPath) else { return }
-            guard fm.fileExists(atPath: cleanPath) else { return }
+            guard fm.fileExists(atPath: cleanPath), !isSymlinkOrICloudPlaceholder(cleanPath) else { return }
             let size = Scanner.directorySize(cleanPath)
             guard size >= minSize else { return }
             coveredPaths.insert(lowerPath)
@@ -281,7 +282,7 @@ final class CleanCore {
             for entry in dlEntries where !entry.hasPrefix(".") {
                 let full = (downloadsDir as NSString).appendingPathComponent(entry)
                 var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: full, isDirectory: &isDir) else { continue }
+                guard fm.fileExists(atPath: full, isDirectory: &isDir), !isSymlinkOrICloudPlaceholder(full) else { continue }
                 let ext = (entry as NSString).pathExtension.lowercased()
                 let size = itemSize(full)
 
@@ -336,6 +337,8 @@ final class CleanCore {
             items.append(contentsOf: dlCandidates)
         }
 
+        applyRecommendationEngine(to: &items, runningBundleIds: runningBundleIds)
+
         lastItemsById = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
         lastChildrenByParentId.removeAll()
 
@@ -348,6 +351,87 @@ final class CleanCore {
             totalSafeSize: totalSafe,
             totalCautionSize: totalCaution
         )
+    }
+
+    private func isSymlinkOrICloudPlaceholder(_ path: String) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        if url.lastPathComponent.hasSuffix(".icloud") { return true }
+        guard let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .ubiquitousItemDownloadingStatusKey]) else {
+            return false
+        }
+        if values.isSymbolicLink == true { return true }
+        if values.ubiquitousItemDownloadingStatus == .notDownloaded { return true }
+        return false
+    }
+
+    private func collectRunningBundleIds() -> Set<String> {
+        let collect: () -> Set<String> = {
+            var set = Set<String>()
+            for app in NSWorkspace.shared.runningApplications {
+                if let bid = app.bundleIdentifier?.lowercased(), !bid.isEmpty {
+                    set.insert(bid)
+                }
+            }
+            return set
+        }
+        return Thread.isMainThread ? collect() : DispatchQueue.main.sync(execute: collect)
+    }
+
+    private func applyRecommendationEngine(to items: inout [CleanCategoryItem], runningBundleIds: Set<String>) {
+        let now = Date().timeIntervalSince1970
+        let cooldownSeconds: TimeInterval = 24 * 3600
+        let minCacheRecommendBytes: Int64 = 1024 * 1024
+
+        for i in items.indices {
+            var item = items[i]
+            let appLower = item.appId?.lowercased() ?? ""
+            let isRunning = !appLower.isEmpty && runningBundleIds.contains { bid in
+                bid == appLower || bid.hasPrefix(appLower + ".")
+            }
+            item.isRunning = isRunning
+
+            let sizeMB = Double(max(0, item.size)) / (1024.0 * 1024.0)
+            let sizeScore = min(log10(sizeMB + 1.0) / log10(2049.0), 1.0) * 60.0
+            let ageDays = item.modifiedAt.map { max(0.0, (now - $0) / 86400.0) } ?? 7.0
+            let ageScore = min(ageDays / 30.0, 1.0) * 40.0
+            item.score = (sizeScore + ageScore).rounded()
+
+            let withinCooldown = item.modifiedAt.map { (now - $0) < cooldownSeconds } ?? false
+
+            if item.category == "downloads" {
+                if item.recommended && withinCooldown {
+                    item.recommended = false
+                    item.skipReason = "24h 内新增"
+                } else if !item.recommended {
+                    item.skipReason = "需人工核对"
+                }
+            } else if item.safety != "safe" {
+                item.recommended = false
+                item.skipReason = "需人工核对"
+            } else if isRunning {
+                item.recommended = false
+                item.skipReason = "应用运行中"
+            } else if item.appId == "group:sys-logs" {
+                item.recommended = false
+                item.skipReason = "需展开自选"
+            } else if item.cleanKind == "trash-dir" || item.cleanKind == "trash-file" {
+                if withinCooldown {
+                    item.recommended = false
+                    item.skipReason = "24h 内活跃"
+                } else if item.size < minCacheRecommendBytes {
+                    item.recommended = false
+                    item.skipReason = "体积较小 (<1MB)"
+                } else {
+                    item.recommended = true
+                    item.skipReason = nil
+                }
+            } else {
+                item.recommended = true
+                item.skipReason = nil
+            }
+
+            items[i] = item
+        }
     }
 
     private func itemSize(_ path: String) -> Int64 {
@@ -378,7 +462,7 @@ final class CleanCore {
         for entry in entries where entry != ".DS_Store" {
             let full = URL(fileURLWithPath: (parent.path as NSString).appendingPathComponent(entry)).standardizedFileURL.path
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: full, isDirectory: &isDir) else { continue }
+            guard fm.fileExists(atPath: full, isDirectory: &isDir), !isSymlinkOrICloudPlaceholder(full) else { continue }
             let size = itemSize(full)
             let child = CleanChildItem(
                 id: full,
@@ -448,31 +532,36 @@ final class CleanCore {
                     if let subPaths = childPaths {
                         let allowedChildren = self.lastChildrenByParentId[item.id] ?? [:]
                         for cp in subPaths {
-                            guard allowedChildren[cp] != nil, self.isSafeCleanPath(cp) else {
-                                onLine("⚠ 安全拦截：已跳过非受控子路径 \(cp)")
+                            guard allowedChildren[cp] != nil, self.isSafeCleanPath(cp), !self.isSymlinkOrICloudPlaceholder(cp) else {
+                                onLine("⚠ 安全拦截：已跳过非受控或软链/iCloud 路径 \(cp)")
                                 failed += 1
                                 continue
                             }
                             guard self.fm.fileExists(atPath: cp) else { continue }
+                            let childSize = allowedChildren[cp]?.size ?? 0
                             do {
                                 try self.fm.trashItem(at: URL(fileURLWithPath: cp), resultingItemURL: nil)
+                                self.appendCleanAuditLog(id: item.id, path: cp, size: childSize, status: "trashed")
                                 onLine("✓ 已移至废纸篓：\((cp as NSString).lastPathComponent)（\(cp)）")
                             } catch {
+                                self.appendCleanAuditLog(id: item.id, path: cp, size: childSize, status: "failed:\(error.localizedDescription)")
                                 onLine("✗ 清理失败 \(cp)：\(error.localizedDescription)")
                                 failed += 1
                             }
                         }
                     } else {
-                        guard self.isSafeCleanPath(item.path) else {
-                            onLine("⚠ 安全拦截：已跳过非受控路径 \(item.path)")
+                        guard self.isSafeCleanPath(item.path), !self.isSymlinkOrICloudPlaceholder(item.path) else {
+                            onLine("⚠ 安全拦截：已跳过非受控或软链/iCloud 路径 \(item.path)")
                             failed += 1
                             continue
                         }
                         guard self.fm.fileExists(atPath: item.path) else { continue }
                         do {
                             try self.fm.trashItem(at: URL(fileURLWithPath: item.path), resultingItemURL: nil)
+                            self.appendCleanAuditLog(id: item.id, path: item.path, size: item.size, status: "trashed")
                             onLine("✓ 已移至废纸篓：\(item.name)（\(item.path)）")
                         } catch {
+                            self.appendCleanAuditLog(id: item.id, path: item.path, size: item.size, status: "failed:\(error.localizedDescription)")
                             onLine("✗ 清理失败 \(item.name)：\(error.localizedDescription)")
                             failed += 1
                         }
@@ -484,6 +573,22 @@ final class CleanCore {
             }
 
             completion(failed == 0 ? 0 : 1)
+        }
+    }
+
+    private func appendCleanAuditLog(id: String, path: String, size: Int64, status: String) {
+        let logDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/BrewManager")
+        try? fm.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+        let logFile = (logDir as NSString).appendingPathComponent("clean-audit.log")
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(ts)] status=\(status) id=\(id) size=\(size) path=\(path)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if fm.fileExists(atPath: logFile), let fh = FileHandle(forWritingAtPath: logFile) {
+            fh.seekToEndOfFile()
+            fh.write(data)
+            try? fh.close()
+        } else {
+            try? data.write(to: URL(fileURLWithPath: logFile), options: .atomic)
         }
     }
 

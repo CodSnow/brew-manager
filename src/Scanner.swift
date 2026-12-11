@@ -363,16 +363,32 @@ final class Scanner {
     /// 渲染应用图标为 128px PNG 的 base64 data URL；128px 保证 44px 展示在 Retina 下依旧清晰
     static func iconDataURL(forAppPath path: String) -> String? {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
-        let sourceIcon = NSWorkspace.shared.icon(forFile: path)
-        // 重绘到固定 128px 位图，避免携带 icns 原始多分辨率位图（可达 MB 级）
-        let canvas = NSImage(size: NSSize(width: 128, height: 128))
-        canvas.lockFocus()
-        sourceIcon.draw(in: NSRect(x: 0, y: 0, width: 128, height: 128))
-        canvas.unlockFocus()
-        guard let tiff = canvas.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        guard let png = rep.representation(using: NSBitmapImageRep.FileType.png, properties: [:]) else { return nil }
-        return "data:image/png;base64," + png.base64EncodedString()
+        let renderIcon: () -> String? = {
+            let sourceIcon = NSWorkspace.shared.icon(forFile: path)
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 128,
+                pixelsHigh: 128,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else { return nil }
+            rep.size = NSSize(width: 128, height: 128)
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                sourceIcon.draw(in: NSRect(x: 0, y: 0, width: 128, height: 128))
+                ctx.flushGraphics()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+            return "data:image/png;base64," + png.base64EncodedString()
+        }
+        return Thread.isMainThread ? renderIcon() : DispatchQueue.main.sync(execute: renderIcon)
     }
 
     /// 从收据读取实际安装位置（volume + location）
@@ -431,7 +447,8 @@ final class Scanner {
         let url = URL(fileURLWithPath: path)
         let keys: [URLResourceKey] = [
             .totalFileAllocatedSizeKey, .fileAllocatedSizeKey,
-            .isRegularFileKey, .isSymbolicLinkKey
+            .isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey,
+            .ubiquitousItemDownloadingStatusKey
         ]
         guard let enumerator = FileManager.default.enumerator(
             at: url, includingPropertiesForKeys: keys,
@@ -441,7 +458,14 @@ final class Scanner {
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
             guard let values = try? fileURL.resourceValues(forKeys: Set(keys)) else { continue }
-            if values.isSymbolicLink == true { continue }
+            if values.isSymbolicLink == true {
+                if values.isDirectory == true { enumerator.skipDescendants() }
+                continue
+            }
+            if fileURL.lastPathComponent.hasSuffix(".icloud")
+                || values.ubiquitousItemDownloadingStatus == .notDownloaded {
+                continue
+            }
             if values.isRegularFile == true {
                 total += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
             }

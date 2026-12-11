@@ -258,6 +258,9 @@ struct CleanCategoryItem: Codable {
     var modifiedAt: Double?         // 修改时间戳
     var appId: String?              // 所属应用标识（用于按应用分组）
     var appName: String?            // 所属应用展示名（如 "QQ"、"微信 (WeChat)"）
+    var isRunning: Bool?            // 所属应用当前是否正在运行
+    var score: Double?              // 推荐优先级打分 (0-100)
+    var skipReason: String?         // 不自动推荐的原因（如 "应用运行中"、"24h 内活跃"）
 }
 
 /// 垃圾清理子项（应用缓存目录内的具体文件或子目录）
