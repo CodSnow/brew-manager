@@ -68,7 +68,16 @@ final class BrewCore {
 
     var cellar: String { prefix + "/Cellar" }
     var caskroom: String { prefix + "/Caskroom" }
-    var cacheDir: String { NSHomeDirectory() + "/Library/Caches/Homebrew" }
+    var cacheDir: String {
+        if let custom = ProcessInfo.processInfo.environment["HOMEBREW_CACHE"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom).standardizedFileURL.path
+        }
+        return NSHomeDirectory() + "/Library/Caches/Homebrew"
+    }
+
+    var downloadsCacheDir: String {
+        cacheDir + "/downloads"
+    }
 
     /// GUI 应用启动时 PATH 极简，必须显式补全，否则 brew 内部的 git/curl 找不到。
     private func baseEnvironment() -> [String: String] {
@@ -86,6 +95,7 @@ final class BrewCore {
         env["HOMEBREW_NO_ANALYTICS"] = "1"
         env["HOMEBREW_NO_ENV_HINTS"] = "1"
         env["HOMEBREW_NO_INSTALL_CLEANUP"] = "1"
+        env["HOMEBREW_NO_AUTOREMOVE"] = "1"
         env["LC_ALL"] = "en_US.UTF-8"
         env["LANG"] = "en_US.UTF-8"
         return env

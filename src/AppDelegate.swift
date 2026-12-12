@@ -266,6 +266,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             performCleanListChildren(id: id, args: args)
         case "cleanExecute":
             performCleanExecute(id: id, args: args)
+        case "cleanPrecheckRunning":
+            performCleanPrecheckRunning(id: id, args: args)
+        case "cleanQuitApps":
+            performCleanQuitApps(id: id, args: args)
+        case "cleanHistoryList":
+            performCleanHistoryList(id: id)
+        case "cleanRestoreBatch":
+            performCleanRestoreBatch(id: id, args: args)
+        case "cleanPurgeQuarantine":
+            performCleanPurgeQuarantine(id: id, args: args)
+        case "cleanFirstAidRepair":
+            performCleanFirstAidRepair(id: id, args: args)
         case "dockerOverview":
             performDockerOverview(id: id)
         case "dockerStartApp":
@@ -799,13 +811,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
 
-        CleanCore.shared.cleanSelected(targets: targets, brewSnapshot: snapshot, onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
-        }, completion: { [weak self] code in
+        let modeRaw = (args["storageMode"] as? String) ?? "quarantine"
+        let storageMode = CleanStorageMode(rawValue: modeRaw) ?? .quarantine
+        let runningPolicy = (args["runningPolicy"] as? String) ?? "skip"
+
+        CleanCore.shared.cleanSelected(
+            targets: targets,
+            brewSnapshot: snapshot,
+            storageMode: storageMode,
+            runningPolicy: runningPolicy,
+            onLine: { [weak self] line in
+                self?.stream(id, ["line": line])
+            },
+            completion: { [weak self] code, batchId in
+                guard let self else { return }
+                self.done(id, code)
+                self.resolve(id, ["code": code, "batchId": batchId ?? ""])
+            }
+        )
+    }
+
+    private func performCleanPrecheckRunning(id: String, args: [String: Any]) {
+        let ids = (args["ids"] as? [String]) ?? []
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            self.done(id, code)
-            self.resolve(id, ["code": code])
-        })
+            let running = CleanCore.shared.precheckRunningApps(for: ids)
+            self.resolve(id, ["runningApps": Self.toJSONable(running)])
+        }
+    }
+
+    private func performCleanQuitApps(id: String, args: [String: Any]) {
+        let bundleIds = (args["bundleIds"] as? [String]) ?? []
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let results = CleanCore.shared.gracefullyQuitApps(bundleIds: bundleIds, timeout: 6.0)
+            self.resolve(id, ["results": results])
+        }
+    }
+
+    private func performCleanHistoryList(id: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let summary = CleanQuarantineManager.shared.summary(expiryDays: 7.0)
+            self.resolve(id, Self.toJSONable(summary))
+        }
+    }
+
+    private func performCleanRestoreBatch(id: String, args: [String: Any]) {
+        guard let batchId = args["batchId"] as? String, !batchId.isEmpty else {
+            reject(id, "缺少批次号 batchId")
+            return
+        }
+        let filterAppId = args["appId"] as? String
+        let filterEntryIds = (args["entryIds"] as? [String]).map { Set($0) }
+        let policyRaw = (args["conflictPolicy"] as? String) ?? "safeMerge"
+        let policy = CleanRestoreConflictPolicy(rawValue: policyRaw) ?? .safeMerge
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let result = CleanQuarantineManager.shared.restore(
+                batchId: batchId,
+                filterAppId: filterAppId,
+                filterEntryIds: filterEntryIds,
+                conflictPolicy: policy,
+                onLine: { [weak self] line in
+                    self?.stream(id, ["line": line])
+                }
+            )
+            self.done(id, result.failedCount == 0 ? 0 : 1)
+            self.resolve(id, Self.toJSONable(result))
+        }
+    }
+
+    private func performCleanPurgeQuarantine(id: String, args: [String: Any]) {
+        let mode = (args["mode"] as? String) ?? "selected"
+        let batchIds = (args["batchIds"] as? [String]) ?? []
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let reclaimed: Int64
+            switch mode {
+            case "expired":
+                let days = (args["olderThanDays"] as? Double) ?? 7.0
+                reclaimed = CleanQuarantineManager.shared.purgeExpiredBatches(olderThanDays: days) { line in
+                    self.stream(id, ["line": line])
+                }
+            case "all":
+                let allIds = CleanQuarantineManager.shared.listBatches()
+                    .filter { $0.storageMode == .quarantine && $0.status != "purged" }
+                    .map { $0.batchId }
+                reclaimed = CleanQuarantineManager.shared.purgeBatches(batchIds: allIds) { line in
+                    self.stream(id, ["line": line])
+                }
+            default:
+                reclaimed = CleanQuarantineManager.shared.purgeBatches(batchIds: batchIds) { line in
+                    self.stream(id, ["line": line])
+                }
+            }
+            self.done(id, 0)
+            self.resolve(id, ["reclaimedBytes": reclaimed])
+        }
+    }
+
+    private func performCleanFirstAidRepair(id: String, args: [String: Any]) {
+        let batchId = args["batchId"] as? String
+        let appId = args["appId"] as? String
+        let targetDir = args["targetAppSupportDir"] as? String
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let result = CleanQuarantineManager.shared.repairFirstAid(
+                batchId: batchId,
+                appId: appId,
+                targetAppSupportDir: targetDir,
+                onLine: { [weak self] line in
+                    self?.stream(id, ["line": line])
+                }
+            )
+            self.done(id, result.permissionIssues.isEmpty ? 0 : 1)
+            self.resolve(id, Self.toJSONable(result))
+        }
     }
 
     // MARK: - Docker

@@ -1703,7 +1703,12 @@ final class DesktopAppCore {
                 onLine("✓ 已移至废纸篓：\(clean)")
                 return
             } catch {
-                // 诸如 /private/tmp 等跨卷或特殊临时路径若无法移入废纸篓，再回退直接删除
+                let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.path
+                let isTempPath = clean.hasPrefix("/private/tmp/") || clean.hasPrefix("/tmp/") || clean.hasPrefix(tmpRoot.hasSuffix("/") ? tmpRoot : tmpRoot + "/")
+                guard isTempPath else {
+                    onLine("⚠ 移入废纸篓失败（已中止以防误删）：\(clean) — \(error.localizedDescription)")
+                    return
+                }
             }
         }
         do {

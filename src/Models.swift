@@ -241,29 +241,50 @@ struct DesktopAppUninstallPreview: Codable {
     var networkInfo: DesktopAppNetworkInfo
 }
 
-/// 垃圾清理单项（系统/浏览器/社交软件/下载目录/Brew）
-struct CleanCategoryItem: Codable {
-    var id: String                  // 唯一标识
-    var category: String            // "system" | "browser" | "social" | "downloads" | "brew"
-    var name: String                // 展示名
-    var detail: String              // 说明
-    var path: String                // 真实路径（brew 类为空或对应 cache 目录）
-    var size: Int64                 // 字节；-1 表示尚未统计
-    var safety: String              // "safe"（可再生缓存）| "caution"（含下载文件/接收文件，默认不勾选）
-    var defaultChecked: Bool
-    var cleanKind: String           // "trash-dir" | "trash-file" | "brew-cleanup" | "brew-autoremove"
-    var extraFormulae: [String]     // brew-autoremove 时存放目标包列表
-    var subType: String             // 下载文件夹子类型："installer" | "archive" | "media" | "document" | "folder" | "other" | ""
-    var recommended: Bool           // 是否推荐清理（如安装包/压缩包）
-    var modifiedAt: Double?         // 修改时间戳
-    var appId: String?              // 所属应用标识（用于按应用分组）
-    var appName: String?            // 所属应用展示名（如 "QQ"、"微信 (WeChat)"）
-    var isRunning: Bool?            // 所属应用当前是否正在运行
-    var score: Double?              // 推荐优先级打分 (0-100)
-    var skipReason: String?         // 不自动推荐的原因（如 "应用运行中"、"24h 内活跃"）
+/// 清理存储轨：quarantine（推荐默认：同卷 APFS 托管隔离区，免 FDA 一键撤销）| trash（系统废纸篓）| cli（不可逆命令行留痕）
+enum CleanStorageMode: String, Codable {
+    case quarantine
+    case trash
+    case cli
 }
 
-/// 垃圾清理子项（应用缓存目录内的具体文件或子目录）
+/// 撤销恢复遇到原路径已重建时的冲突处理策略
+enum CleanRestoreConflictPolicy: String, Codable {
+    case safeMerge          // 默认：保留应用新建的活跃文件，仅把缺失的历史文件合并补回
+    case backupAndOverwrite // 高级：将当前新路径改名为 .bak-<ts> 后完整回滚隔离区原件
+    case skipExisting       // 保守：原路径若已存在则跳过
+}
+
+/// 垃圾清理单项（系统/浏览器/应用/下载目录/Brew）
+struct CleanCategoryItem: Codable {
+    var id: String                  // 唯一标识
+    var category: String            // "brew" | "browser" | "apps" | "system" | "downloads"
+    var name: String                // 展示名
+    var detail: String              // 说明
+    var path: String                // 真实路径（brew-autoremove 为空）
+    var size: Int64                 // 字节
+    var safety: String              // "safe"（Tier 0）| "review"（Tier 1）| "caution"（Tier 2）
+    var tier: Int                   // 0 = 99.99% 自动推荐白名单 | 1 = 按需深度清理 | 2 = 人工核对高敏区
+    var defaultChecked: Bool        // 强制与 recommended 保持一致
+    var cleanKind: String           // "skeleton-leaf-clean" | "trash-file" | "trash-dir" | "brew-cleanup" | "brew-cleanup-all" | "brew-autoremove"
+    var extraFormulae: [String]     // brew-autoremove 目标包列表
+    var subType: String             // 下载文件夹子类型或分组标签
+    var recommended: Bool           // 是否允许默认自动推荐（仅 Tier 0 且全通过 6 重闸门才可为 true）
+    var modifiedAt: Double?         // 顶层路径修改时间戳
+    var latestLeafModifiedAt: Double? // 递归扫描出的最新叶文件修改时间戳（消除 APFS 父目录 mtime 盲区）
+    var cooldownSeconds: Double     // 本项适用的叶级冷却期（秒）：缓存 72h–7d / 日志 14d / Brew 30d
+    var appId: String?              // 真实所属应用标识（不再被 logs 强行覆写）
+    var appName: String?            // 所属应用展示名
+    var displayGroup: String?       // UI 分组标签（例如 "用户应用运行日志 (~/Library/Logs)"）
+    var isRunning: Bool?            // 所属应用或关联 CLI/Sidecar/Daemon 是否运行中
+    var hasOpenFileHandle: Bool     // 是否检测到同 UID 进程持有该目录下活跃 FD
+    var isMountedImage: Bool        // 下载目录中的 DMG/ISO 是否处于挂载状态
+    var canQuitAndClean: Bool       // 运行中时是否支持 UI 引导「安全退出应用后再清理」
+    var score: Double?              // 推荐优先级打分 (0-100)
+    var skipReason: String?         // 未自动推荐或被拦截的原因
+}
+
+/// 垃圾清理子项（展开目录后的具体文件或子目录）
 struct CleanChildItem: Codable {
     var id: String
     var name: String
@@ -271,14 +292,23 @@ struct CleanChildItem: Codable {
     var size: Int64
     var isDir: Bool
     var modifiedAt: Double?
+    var latestLeafModifiedAt: Double?
+    var hasOpenFileHandle: Bool
+    var isProtectedObject: Bool     // 软链/Socket/Dataless/SIP/替身，UI 禁用勾选
+    var skipReason: String?
 }
 
 /// 垃圾清理扫描汇总
 struct CleanScanOverview: Codable {
     var items: [CleanCategoryItem]
     var brewSkipped: [String]
-    var totalSafeSize: Int64
-    var totalCautionSize: Int64
+    var totalSafeSize: Int64        // Tier 0 推荐可释放体积
+    var totalReviewSize: Int64      // Tier 1 按需深度清理体积
+    var totalCautionSize: Int64     // Tier 2 人工核对高敏区体积
+    var quarantineSize: Int64       // 当前隔离区暂存总占用（待清空才释放物理空间）
+    var quarantineBatchCount: Int   // 隔离区可撤销批次数
+    var expiredQuarantineCount: Int // 超过 7 天提醒清空的批次数
+    var hasFullDiskAccess: Bool     // 是否具备 FDA（用于提示废纸篓直回能力）
 }
 
 /// Docker 镜像
@@ -335,4 +365,78 @@ struct DockerOverview: Codable {
     var containers: [DockerContainerInfo]
     var volumes: [DockerVolumeInfo]
     var errorMessage: String
+}
+
+// MARK: - 事务隔离区、历史清单与急救恢复模型
+
+struct BrewRemovedRecord: Codable {
+    var name: String
+    var version: String
+}
+
+struct CleanTransactionItem: Codable {
+    var entryId: String             // 单条记录唯一 ID
+    var itemId: String              // 关联 CleanCategoryItem.id
+    var appId: String?
+    var appName: String?
+    var category: String
+    var originalPath: String        // 清理前完整路径
+    var parentDirectory: String     // 所在父目录（供急救箱重建目录骨架）
+    var storedPath: String          // 隔离区实际路径，或捕获到的 ~/.Trash 真实 resultingItemURL.path
+    var storageMode: CleanStorageMode
+    var size: Int64
+    var wasDirectory: Bool
+    var posixPermissions: Int       // 原条目 POSIX 权限位（如 0o644 / 0o755）
+    var parentPermissions: Int      // 原父目录 POSIX 权限位（供骨架自愈）
+    var status: String              // "active" | "restored" | "purged"
+    var restoredAt: Double?
+}
+
+struct CleanTransactionBatch: Codable {
+    var batchId: String             // 格式：clean-YYYYMMDD-HHmmss-<uuid8>
+    var createdAt: Double
+    var storageMode: CleanStorageMode
+    var totalSize: Int64
+    var itemCount: Int
+    var status: String              // "active" | "partial_restored" | "restored" | "purged"
+    var items: [CleanTransactionItem]
+    var brewRemovedFormulae: [BrewRemovedRecord] // 供通道 C 生成 brew install 还原命令
+    var cliCommands: [String]       // 记录执行过的不可逆 CLI 命令
+    var summary: String
+}
+
+struct CleanQuarantineSummary: Codable {
+    var totalSize: Int64
+    var activeBatchCount: Int
+    var expiredBatchCount: Int
+    var quarantineRoot: String
+    var batches: [CleanTransactionBatch]
+}
+
+struct CleanRestoreResult: Codable {
+    var batchId: String
+    var restoredCount: Int
+    var mergedCount: Int
+    var skippedCount: Int
+    var failedCount: Int
+    var requiresFinderPutBack: Bool // 废纸篓模式且无 FDA 时为 true
+    var finderRevealPaths: [String] // 已在访达中选中的废纸篓路径
+    var messages: [String]
+}
+
+struct CleanFirstAidResult: Codable {
+    var appName: String
+    var recreatedDirs: [String]
+    var permissionIssues: [String]
+    var suggestedFixCommand: String // 若检出 root:staff 等属主异常，给出精确一键复制命令
+    var messages: [String]
+}
+
+struct CleanPrecheckRunningApp: Codable {
+    var appId: String
+    var appName: String
+    var bundleId: String
+    var pids: [Int32]
+    var affectedItemIds: [String]
+    var canGracefullyQuit: Bool
 }

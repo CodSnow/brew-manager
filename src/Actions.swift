@@ -54,14 +54,21 @@ final class ActionRunner {
     private let core = BrewCore.shared
     private let scanner = Scanner()
 
-    /// 与 Scanner 保持一致：autoremove 时主动跳过这些基础组件
+    /// 与 Scanner 保持一致：autoremove 时主动跳过这些基础组件与常见共享运行时
     private let protectedBaseline: Set<String> = [
-        "ca-certificates", "openssl@3", "openssl@1.1", "pkgconf", "pkg-config"
+        "ca-certificates", "openssl@3", "openssl@1.1", "pkgconf", "pkg-config",
+        "icu4c", "node", "llvm", "gcc", "gmp", "mpfr", "libmpc",
+        "libpq", "readline", "sqlite", "zstd", "xz", "zlib", "libffi", "gettext", "libiconv"
     ]
 
-    /// 自动清理比手动卸载更保守：Python 运行时也一并跳过
+    private let protectedPrefixes: [String] = [
+        "python@", "openssl@", "icu4c@", "node@", "llvm@", "gcc@",
+        "postgresql@", "php@", "ruby@", "openjdk@", "go@"
+    ]
+
+    /// 自动清理比手动卸载更保守：基础共享库与运行时一并跳过
     private func isProtectedFromAutoremove(_ name: String) -> Bool {
-        protectedBaseline.contains(name) || name.hasPrefix("python@")
+        protectedBaseline.contains(name) || protectedPrefixes.contains { name.hasPrefix($0) }
     }
 
     // MARK: - 互斥
@@ -243,15 +250,21 @@ final class ActionRunner {
 
     /// 生成临时的 SUDO_ASKPASS 助手脚本：调用 osascript 弹出密码框并返回输入
     private func makeAskpassHelper(action: String) -> String? {
+        let safeAction = action
+            .replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
         let script = """
         #!/bin/bash
-        /usr/bin/osascript -e 'display dialog "Brew Manager 正在\(action)，需要管理员权限，请输入登录密码：" with title "Brew Manager" default answer "" with hidden answer' -e 'return text returned of result' 2>/dev/null
+        /usr/bin/osascript -e 'display dialog "Brew Manager 正在\(safeAction)，需要管理员权限，请输入登录密码：" with title "Brew Manager" default answer "" with hidden answer' -e 'return text returned of result' 2>/dev/null
         """
         let path = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("brew-manager-askpass-\(UUID().uuidString).sh")
         do {
             try script.write(toFile: path, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
             return path
         } catch {
             return nil
@@ -260,9 +273,14 @@ final class ActionRunner {
 
     // MARK: - 清理
 
-    private func parseAutoremove(_ output: String) -> [String] {
+    private func parseAutoremove(_ output: String, snapshot: ScanSnapshot? = nil) -> [String] {
         var candidates: [String] = []
         var collecting = false
+        let validTokenRegex = try? NSRegularExpression(pattern: #"^[a-zA-Z0-9][a-zA-Z0-9@_./+-]*$"#)
+        let knownFormulaNames: Set<String>? = snapshot.map { snap in
+            Set(snap.packages.filter { $0.kind == "formula" }.map { $0.name })
+        }
+
         for line in output.split(separator: "\n").map(String.init) {
             if line.contains("Would autoremove") || line.contains("would be removed") || line.contains("Autoremoving") {
                 collecting = true
@@ -272,11 +290,14 @@ final class ActionRunner {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { continue }
             if trimmed.hasPrefix("==>") { continue }
-            if trimmed.hasPrefix("Would") || trimmed.hasPrefix("This operation") { break }
+            if trimmed.hasPrefix("Would") || trimmed.hasPrefix("This operation") || trimmed.hasPrefix("Warning:") { break }
             // 兼容单行单个与多列空格分隔的包名
             for token in trimmed.split(whereSeparator: { $0.isWhitespace }) {
                 let s = String(token)
-                if !s.isEmpty && !candidates.contains(s) {
+                let range = NSRange(location: 0, length: (s as NSString).length)
+                guard validTokenRegex?.firstMatch(in: s, range: range) != nil else { continue }
+                if let known = knownFormulaNames, !known.contains(s) { continue }
+                if !candidates.contains(s) {
                     candidates.append(s)
                 }
             }
@@ -353,15 +374,33 @@ final class ActionRunner {
         return total
     }
 
-    func previewCleanup(snapshot: ScanSnapshot) -> CleanupPreviewResult {
+    private func ensureValidSnapshot(_ snapshot: ScanSnapshot?) -> ScanSnapshot? {
+        if let s = snapshot, !s.packages.isEmpty { return s }
+        return try? scanner.scan()
+    }
+
+    func previewCleanup(snapshot: ScanSnapshot?) -> CleanupPreviewResult {
         let cleanup = (try? core.run(["cleanup", "-n"], timeout: 180))?.combined ?? ""
         let autoremove = (try? core.run(["autoremove", "-n"], timeout: 180))?.combined ?? ""
-        let all = parseAutoremove(autoremove)
-        let protectedSet = expandProtectedFormulae(in: all, snapshot: snapshot)
-        let candidates = topoSortLeafFirst(all.filter { !protectedSet.contains($0) }, snapshot: snapshot)
+
+        guard let effectiveSnap = ensureValidSnapshot(snapshot), !effectiveSnap.packages.isEmpty else {
+            let reclaimable = Self.parseCleanupReclaimableBytes(cleanup)
+            return CleanupPreviewResult(
+                cleanupOutput: cleanup.trimmingCharacters(in: .whitespacesAndNewlines),
+                autoremoveOutput: autoremove.trimmingCharacters(in: .whitespacesAndNewlines),
+                autoremoveFormulae: [],
+                skippedFormulae: [],
+                autoremoveSize: 0,
+                cacheSize: reclaimable > 0 ? reclaimable : scanner.cacheSize()
+            )
+        }
+
+        let all = parseAutoremove(autoremove, snapshot: effectiveSnap)
+        let protectedSet = expandProtectedFormulae(in: all, snapshot: effectiveSnap)
+        let candidates = topoSortLeafFirst(all.filter { !protectedSet.contains($0) }, snapshot: effectiveSnap)
         let skipped = all.filter { protectedSet.contains($0) }
 
-        let autoremoveSize = candidates.reduce(Int64(0)) { $0 + max(0, snapshot.byName[$1]?.size ?? 0) }
+        let autoremoveSize = candidates.reduce(Int64(0)) { $0 + max(0, effectiveSnap.byName[$1]?.size ?? 0) }
         let reclaimable = Self.parseCleanupReclaimableBytes(cleanup)
 
         return CleanupPreviewResult(
@@ -380,12 +419,16 @@ final class ActionRunner {
             completion(1)
             return
         }
-        let args = pruneAll ? ["cleanup", "--prune=all"] : ["cleanup"]
-        onLine("$ brew " + args.joined(separator: " "))
-        core.stream(args, onLine: onLine) { code in
+        runCleanupHoldingLock(pruneAll: pruneAll, onLine: onLine) { code in
             self.release()
             completion(code)
         }
+    }
+
+    func runCleanupHoldingLock(pruneAll: Bool = false, onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
+        let args = pruneAll ? ["cleanup", "--prune=all"] : ["cleanup"]
+        onLine("$ HOMEBREW_NO_AUTOREMOVE=1 brew " + args.joined(separator: " "))
+        core.stream(args, extraEnvironment: ["HOMEBREW_NO_AUTOREMOVE": "1"], onLine: onLine, completion: completion)
     }
 
     func runAutoremove(snapshot: ScanSnapshot? = nil, onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
@@ -394,26 +437,43 @@ final class ActionRunner {
             completion(1)
             return
         }
+        runAutoremoveHoldingLock(snapshot: snapshot, onLine: onLine) { code, _ in
+            self.release()
+            completion(code)
+        }
+    }
 
+    func runAutoremoveHoldingLock(
+        snapshot: ScanSnapshot? = nil,
+        onLine: @escaping (String) -> Void,
+        completion: @escaping (Int32, [BrewRemovedRecord]) -> Void
+    ) {
         DispatchQueue.global(qos: .userInitiated).async {
-            defer { self.release() }
+            guard let effectiveSnap = self.ensureValidSnapshot(snapshot), !effectiveSnap.packages.isEmpty else {
+                onLine("✗ 无法获取 Homebrew 依赖图快照，出于安全考虑已中止 autoremove")
+                completion(1, [])
+                return
+            }
 
-            let all = self.autoremoveCandidates()
-            let protectedSet = self.expandProtectedFormulae(in: all, snapshot: snapshot)
-            let targets = self.topoSortLeafFirst(all.filter { !protectedSet.contains($0) }, snapshot: snapshot)
+            let rawOutput = (try? self.core.run(["autoremove", "-n"], timeout: 180))?.combined ?? ""
+            let all = self.parseAutoremove(rawOutput, snapshot: effectiveSnap)
+            let protectedSet = self.expandProtectedFormulae(in: all, snapshot: effectiveSnap)
+            let targets = self.topoSortLeafFirst(all.filter { !protectedSet.contains($0) }, snapshot: effectiveSnap)
             let skipped = all.count - targets.count
 
             if targets.isEmpty {
                 onLine(all.isEmpty ? "没有需要清理的孤立依赖" : "候选均为基础组件及其依赖，已跳过")
-                completion(0)
+                completion(0, [])
                 return
             }
 
             onLine("将清理 \(targets.count) 个孤立依赖" + (skipped > 0 ? "，跳过 \(skipped) 个基础组件/关联依赖" : ""))
 
             var failed = 0
+            var removed: [BrewRemovedRecord] = []
             for name in targets {
-                onLine("$ brew uninstall \(name)")
+                let ver = effectiveSnap.byName[name]?.version ?? ""
+                onLine("$ HOMEBREW_NO_AUTOREMOVE=1 brew uninstall \(name)")
                 guard let result = try? self.core.run(["uninstall", name], timeout: 300) else {
                     onLine("✗ \(name) 执行失败")
                     failed += 1
@@ -421,11 +481,18 @@ final class ActionRunner {
                 }
                 let text = result.combined.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty { onLine(text) }
-                if !result.succeeded { failed += 1 }
+                if result.succeeded {
+                    removed.append(BrewRemovedRecord(name: name, version: ver))
+                } else {
+                    failed += 1
+                }
             }
 
+            if !removed.isEmpty {
+                onLine("ℹ 如需恢复本次卸载的依赖，可执行：brew install " + removed.map { $0.name }.joined(separator: " "))
+            }
             onLine(failed == 0 ? "✓ 孤立依赖清理完成" : "部分包未能清理，共 \(failed) 个失败")
-            completion(failed == 0 ? 0 : 1)
+            completion(failed == 0 ? 0 : 1, removed)
         }
     }
 

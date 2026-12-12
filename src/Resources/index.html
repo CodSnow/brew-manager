@@ -204,9 +204,9 @@
           </div>
         </div>
         <div class="apps-table-head" id="apps-table-head">
-          <div class="apps-col-name sortable sorted-asc" data-sort="name">应用</div>
+          <div class="apps-col-name sortable" data-sort="name">应用</div>
           <div class="apps-col-ver">版本</div>
-          <div class="apps-col-size sortable" data-sort="size">占用</div>
+          <div class="apps-col-size sortable sorted-desc" data-sort="size">占用</div>
           <div class="apps-col-date sortable" data-sort="date">最近使用 / 安装</div>
           <div class="apps-col-src">来源</div>
           <div class="apps-col-status">状态</div>
@@ -222,6 +222,7 @@
             <div class="apps-sub" id="clean-sub">扫描系统缓存、浏览器缓存、社交办公软件（微信/QQ/钉钉/企业微信）、下载目录及 Homebrew 孤立依赖</div>
           </div>
           <div class="clean-actions">
+            <button class="btn ghost" id="clean-history-btn">清理历史与急救</button>
             <button class="btn ghost" id="clean-brew-modal">缓存与孤立依赖</button>
             <button class="btn ghost" id="clean-sel-safe">仅选推荐项</button>
             <button class="btn ghost" id="clean-sel-none">全不选</button>
@@ -256,7 +257,7 @@
           <div class="clean-col-check"></div>
           <div class="clean-col-name sortable" data-sort="name">清理项</div>
           <div class="clean-col-cat">分类</div>
-          <div class="clean-col-size sortable" data-sort="size">占用</div>
+          <div class="clean-col-size sortable sorted-desc" data-sort="size">占用</div>
           <div class="clean-col-date sortable" data-sort="date">修改时间</div>
           <div class="clean-col-safety">建议</div>
           <div class="clean-col-ops">操作</div>
@@ -353,9 +354,9 @@
               <button class="btn ghost" id="pip-check" disabled>检查更新</button>
             </div>
             <div class="pip-table-head" id="pip-table-head">
-              <div class="pip-col-name sortable sorted-asc" data-sort="name">包名</div>
+              <div class="pip-col-name sortable" data-sort="name">包名</div>
               <div class="pip-col-ver">当前版本</div>
-              <div class="pip-col-size sortable" data-sort="size">占用</div>
+              <div class="pip-col-size sortable sorted-desc" data-sort="size">占用</div>
               <div class="pip-col-src">来源</div>
               <div class="pip-col-status">状态</div>
               <div class="pip-col-ops">操作</div>

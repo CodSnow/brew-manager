@@ -13,6 +13,8 @@ final class NpmCore {
 
     private let core = BrewCore.shared
     private let fm = FileManager.default
+    private let stateQueue = DispatchQueue(label: "com.brewmanager.npmcore.state")
+    private var scannedGitnexusDirs = Set<String>()
 
     private init() {}
 
@@ -120,7 +122,11 @@ final class NpmCore {
             }
         }
 
-        return entries.sorted { $0.size > $1.size }
+        let sorted = entries.sorted { $0.size > $1.size }
+        stateQueue.sync {
+            scannedGitnexusDirs = Set(sorted.map { standardize($0.dataDir) })
+        }
+        return sorted
     }
 
     private func standardize(_ path: String) -> String {
@@ -227,44 +233,68 @@ final class NpmCore {
         }
         let registryPath = NSHomeDirectory() + "/.gitnexus/registry.json"
 
-        do {
-            // 1) 备份注册表
-            if fm.fileExists(atPath: registryPath) {
-                let backup = registryPath + ".backup-" + String(Int(Date().timeIntervalSince1970))
-                try fm.copyItem(atPath: registryPath, toPath: backup)
-                onLine("✓ 注册表已备份：\(backup)")
-            }
+        let stdDir = standardize(entry.dataDir)
+        let allowed = stateQueue.sync { scannedGitnexusDirs.contains(stdDir) }
+        let homeReal = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        let parentReal = URL(fileURLWithPath: (stdDir as NSString).deletingLastPathComponent).resolvingSymlinksInPath().path
+        let leafName = (stdDir as NSString).lastPathComponent
 
-            // 2) 删除数据目录
-            if fm.fileExists(atPath: entry.dataDir) {
-                try fm.removeItem(atPath: entry.dataDir)
-                onLine("✓ 已删除索引目录：\(entry.dataDir)")
-            } else {
-                onLine("· 索引目录不存在（可能已被手动删除）")
-            }
-
-            // 3) 从注册表移除该条目，保持一致
-            if let data = fm.contents(atPath: registryPath),
-               var items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                let before = items.count
-                items.removeAll { ($0["path"] as? String) == entry.projectPath }
-                if items.count != before,
-                   let updated = try? JSONSerialization.data(
-                       withJSONObject: items,
-                       options: [.prettyPrinted, .sortedKeys]
-                   ) {
-                    try updated.write(to: URL(fileURLWithPath: registryPath), options: .atomic)
-                    onLine("✓ 已从注册表移除（\(before) → \(items.count) 条）")
-                }
-            }
-
-            onLine("完成：该项目如需再用 gitnexus，重新 analyze 即可重建索引")
-            ActionRunner.shared.releaseLock()
-            completion(0)
-        } catch {
-            onLine("✗ 失败：\(error.localizedDescription)（注册表备份可恢复）")
+        guard allowed,
+              leafName == ".gitnexus",
+              parentReal.hasPrefix(homeReal + "/"),
+              !CleanSafetyGuard.shared.isDangerousFileObject(stdDir) else {
+            onLine("⚠ 安全拦截：拒绝清理非受控或未经扫描的索引路径 \(entry.dataDir)")
             ActionRunner.shared.releaseLock()
             completion(1)
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { ActionRunner.shared.releaseLock() }
+            do {
+                if self.fm.fileExists(atPath: registryPath) {
+                    let backup = registryPath + ".backup-" + String(Int(Date().timeIntervalSince1970))
+                    try self.fm.copyItem(atPath: registryPath, toPath: backup)
+                    onLine("✓ 注册表已备份：\(backup)")
+                }
+
+                if self.fm.fileExists(atPath: stdDir) {
+                    var batch = CleanQuarantineManager.shared.beginBatch(storageMode: .quarantine)
+                    let tx = try CleanQuarantineManager.shared.stageEntry(
+                        batchId: batch.batchId,
+                        originalPath: stdDir,
+                        itemId: "gitnexus:\(entry.projectName)",
+                        appId: "tool:gitnexus",
+                        appName: "Gitnexus (\(entry.projectName))",
+                        category: "system",
+                        size: Scanner.directorySize(stdDir),
+                        storageMode: .quarantine
+                    )
+                    batch.items.append(tx)
+                    batch.summary = "Gitnexus 索引清理：\(entry.projectName)"
+                    CleanQuarantineManager.shared.commitBatch(batch)
+                    onLine("✓ 已将索引目录安全移入隔离区（可一键撤销）：\(stdDir)")
+                } else {
+                    onLine("· 索引目录不存在（可能已被手动删除）")
+                }
+
+                if let data = self.fm.contents(atPath: registryPath),
+                   var items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    let before = items.count
+                    items.removeAll { ($0["path"] as? String) == entry.projectPath }
+                    if items.count != before,
+                       let updated = try? JSONSerialization.data(withJSONObject: items, options: [.prettyPrinted, .sortedKeys]) {
+                        try updated.write(to: URL(fileURLWithPath: registryPath), options: .atomic)
+                        onLine("✓ 已从注册表移除（\(before) → \(items.count) 条）")
+                    }
+                }
+
+                onLine("完成：该项目如需再用 gitnexus，可在恢复中心一键还原或重新 analyze")
+                completion(0)
+            } catch {
+                onLine("✗ 失败：\(error.localizedDescription)（注册表备份可恢复）")
+                completion(1)
+            }
         }
     }
 

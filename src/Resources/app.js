@@ -9,10 +9,10 @@
     packages: [],
     clusters: [],
     overview: {},
-    pip: { envs: [], current: null, packages: [], loaded: false, checking: false, sort: { key: 'name', dir: 'asc' } },
+    pip: { envs: [], current: null, packages: [], loaded: false, checking: false, sort: { key: 'size', dir: 'desc' } },
     npm: { overview: null, data: [], loaded: false, tab: 'npx', npxSort: { key: 'size', dir: 'desc' }, dataSort: { key: 'size', dir: 'desc' } },
-    apps: { list: [], loaded: false, checking: false, hasMas: false, sort: { key: 'name', dir: 'asc' } },
-    clean: { items: [], selected: new Set(), expanded: new Set(), appExpanded: new Set(), children: {}, childSelected: {}, cat: 'all', dlType: 'all', loaded: false, sort: { key: 'none', dir: 'desc' }, brewSkipped: [] },
+    apps: { list: [], loaded: false, checking: false, hasMas: false, sort: { key: 'size', dir: 'desc' } },
+    clean: { items: [], selected: new Set(), expanded: new Set(), appExpanded: new Set(), children: {}, childSelected: {}, cat: 'all', dlType: 'all', storageMode: 'quarantine', loaded: false, sort: { key: 'size', dir: 'desc' }, brewSkipped: [] },
     docker: { overview: null, loaded: false, tab: 'images', imgSort: { key: 'size', dir: 'desc' }, ctrSort: { key: 'size', dir: 'desc' }, volSort: { key: 'size', dir: 'desc' } },
     filter: 'all',
     query: '',
@@ -2579,25 +2579,35 @@
     return 'indeterminate';
   }
 
+  function cleanGroupKey(it) {
+    return it.displayGroup || it.appId || '';
+  }
+
+  function cleanGroupTitle(it) {
+    return it.displayGroup || it.appName || '';
+  }
+
   function buildCleanDisplayEntries(filtered) {
     const entries = [];
     const groupsByApp = new Map();
     for (const it of filtered) {
-      if (it.appId && it.appName) {
-        let g = groupsByApp.get(it.appId);
+      const grpKey = cleanGroupKey(it);
+      const grpTitle = cleanGroupTitle(it);
+      if (grpKey && grpTitle) {
+        let g = groupsByApp.get(grpKey);
         if (!g) {
           g = {
             kind: 'app',
-            key: `app:${it.appId}`,
-            appId: it.appId,
-            appName: it.appName,
+            key: `app:${grpKey}`,
+            appId: grpKey,
+            appName: grpTitle,
             category: it.category,
             items: [],
-            name: it.appName,
+            name: grpTitle,
             size: 0,
             date: 0,
           };
-          groupsByApp.set(it.appId, g);
+          groupsByApp.set(grpKey, g);
           entries.push(g);
         }
         g.items.push(it);
@@ -2627,7 +2637,11 @@
     const pState = cleanParentCheckState(it);
     const chkCls = pState === 'checked' ? ' checked' : (pState === 'indeterminate' ? ' indeterminate' : '');
     let safetyBadge;
-    if (it.isRunning) {
+    if (it.isMountedImage) {
+      safetyBadge = '<span class="badge orange" title="该磁盘映像当前已挂载，已锁定禁止清理">已挂载</span>';
+    } else if (it.hasOpenFileHandle) {
+      safetyBadge = '<span class="badge orange" title="检测到活跃进程正在读写该目录">文件占用中</span>';
+    } else if (it.isRunning) {
       safetyBadge = '<span class="badge orange" title="该应用正在运行，建议关闭后再清理，已从一键推荐排除">运行中</span>';
     } else if (it.recommended) {
       safetyBadge = `<span class="badge blue" title="推荐指数 ${Math.round(it.score || 0)}/100">推荐清理</span>`;
@@ -2635,12 +2649,13 @@
       const reason = it.skipReason || '安全可清';
       safetyBadge = `<span class="badge green" title="${esc(reason)}">${esc(reason)}</span>`;
     } else {
-      safetyBadge = `<span class="badge orange" title="${esc(it.skipReason || '请核对')}">请核对</span>`;
+      const reason = it.skipReason || '请核对';
+      safetyBadge = `<span class="badge orange" title="${esc(reason)}">${esc(reason)}</span>`;
     }
     const subLine = it.path
       ? `${it.detail} · ${it.path.replace(/^\/Users\/[^/]+/, '~')}`
       : it.detail;
-    const canExpand = it.cleanKind === 'trash-dir';
+    const canExpand = it.cleanKind === 'skeleton-leaf-clean' || it.cleanKind === 'trash-dir';
     const isExpanded = state.clean.expanded.has(it.id);
 
     let childrenHtml = '';
@@ -2662,10 +2677,11 @@
         childrenHtml = `<div class="clean-children">${sortedKids.map((c) => `
           <div class="clean-child-row" data-clean-parent="${esc(it.id)}" data-clean-child="${esc(c.id)}">
             <div class="clean-col-check">
-              <div class="checkbox${selKids.has(c.id) ? ' checked' : ''}" data-clean-child-check="${esc(c.id)}" data-clean-parent="${esc(it.id)}"></div>
+              <div class="checkbox${selKids.has(c.id) ? ' checked' : ''}${c.isProtectedObject ? ' disabled' : ''}" data-clean-child-check="${esc(c.id)}" data-clean-parent="${esc(it.id)}" ${c.isProtectedObject ? `title="${esc(c.skipReason || '已锁定')}"` : ''}></div>
             </div>
             <div class="apps-name-wrap">
               <div class="apps-name" title="${esc(c.path)}">${esc(c.name)}</div>
+              ${c.skipReason ? `<div class="apps-meta">${esc(c.skipReason)}</div>` : ''}
             </div>
             <div><span class="badge gray">${c.isDir ? '子目录' : '文件'}</span></div>
             <div class="clean-size">${fmtBytes(c.size)}</div>
@@ -2854,7 +2870,7 @@
   }
 
   function executeCleanForApp(appId) {
-    const appItems = state.clean.items.filter((it) => it.appId === appId);
+    const appItems = state.clean.items.filter((it) => cleanGroupKey(it) === appId);
     if (!appItems.length) return;
     let chosen = collectCleanTargets(appItems);
     if (!chosen.length) {
@@ -2907,13 +2923,55 @@
     const chosen = Array.isArray(chosenOverride) ? chosenOverride : collectCleanTargets();
     if (!chosen.length) return;
     const totalBytes = chosen.reduce((acc, it) => acc + Math.max(0, it.size || 0), 0);
+    const chosenIds = new Set(chosen.map((c) => c.id));
+    let runningApps = [];
+    try {
+      const pre = await call('cleanPrecheckRunning', { ids: Array.from(chosenIds) });
+      runningApps = (pre && pre.runningApps) || [];
+    } catch (_) {
+      runningApps = [];
+    }
+    const quittableApps = runningApps.filter((a) => a.canGracefullyQuit);
+    let mode = state.clean.storageMode || 'quarantine';
+    let runningPolicy = 'skip';
 
     showModal({
       title: modalTitle,
-      sub: `共 ${chosen.length} 项，预计释放 ${fmtBytes(totalBytes)}`,
+      sub: `共 ${chosen.length} 项，预计处理 ${fmtBytes(totalBytes)}`,
       body: `
-        <div class="notice info">本地缓存与下载文件将安全移至废纸篓；Homebrew 孤立依赖将按依赖拓扑顺序逐个卸载。</div>
-        <div class="apps-checklist" style="margin-top:10px;max-height:200px">
+        <div class="notice info">默认先移入同卷 APFS 隔离区（不占额外空间、免系统权限支持应用内一键无损撤销）；确认无异常后可在「清理历史与急救」中彻底清空释放空间。</div>
+        ${runningApps.length ? `
+          <div class="notice warn" style="margin-top:8px">
+            <div>检测到 ${runningApps.length} 个应用正在运行（${esc(runningApps.map((a) => a.appName).join('、'))}）：</div>
+            ${quittableApps.length ? `
+              <div style="display:flex;gap:12px;margin-top:6px;font-size:11.5px">
+                <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+                  <input type="radio" name="clean-running-policy" value="skip" checked> <span>跳过运行中的应用</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+                  <input type="radio" name="clean-running-policy" value="quitAndClean"> <span>安全退出应用</span>
+                </label>
+              </div>
+            ` : ''}
+          </div>
+        ` : ''}
+        <div class="clean-mode-row" id="clean-mode-row">
+          <label class="clean-mode-opt${mode === 'quarantine' ? ' active' : ''}" data-mode="quarantine">
+            <input type="radio" name="clean-mode" value="quarantine" ${mode === 'quarantine' ? 'checked' : ''}>
+            <div>
+              <div style="font-weight:600">应用隔离区（推荐）</div>
+              <div class="apps-meta">同卷原子移动，支持一键撤销与安全合并</div>
+            </div>
+          </label>
+          <label class="clean-mode-opt${mode === 'trash' ? ' active' : ''}" data-mode="trash">
+            <input type="radio" name="clean-mode" value="trash" ${mode === 'trash' ? 'checked' : ''}>
+            <div>
+              <div style="font-weight:600">移入废纸篓</div>
+              <div class="apps-meta">进入废纸篓，受 TCC 保护需在访达放回</div>
+            </div>
+          </label>
+        </div>
+        <div class="apps-checklist" style="margin-top:10px;max-height:190px">
           ${chosen.map((it) => `
             <div class="apps-check-item" style="cursor:default">
               <div class="apps-item-main">
@@ -2930,6 +2988,16 @@
       actions: `
         <button class="btn ghost" id="modal-cancel">取消</button>
         <button class="btn danger" id="modal-confirm">开始清理</button>`,
+    });
+    $$('input[name="clean-running-policy"]').forEach((r) => {
+      r.addEventListener('change', () => { runningPolicy = r.value; });
+    });
+    $$('#clean-mode-row .clean-mode-opt').forEach((opt) => {
+      opt.addEventListener('click', () => {
+        mode = opt.dataset.mode;
+        state.clean.storageMode = mode;
+        $$('#clean-mode-row .clean-mode-opt').forEach((x) => x.classList.toggle('active', x === opt));
+      });
     });
     $('#modal-cancel').addEventListener('click', closeModal);
     $('#modal-confirm').addEventListener('click', async () => {
@@ -2956,7 +3024,7 @@
         const payloadItems = chosen.map((t) => (
           t.childPaths ? { id: t.id, childPaths: t.childPaths } : { id: t.id }
         ));
-        const res = await call('cleanExecute', { items: payloadItems }, (payload) => {
+        const res = await call('cleanExecute', { items: payloadItems, storageMode: mode, runningPolicy }, (payload) => {
           if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
         });
         const hasBrew = chosen.some((it) => it.category === 'brew');
@@ -2988,6 +3056,141 @@
         state.busy = false;
       }
     });
+  }
+
+  async function openCleanRecoveryModal() {
+    showModal({
+      title: '清理历史与急救恢复中心',
+      sub: '同卷 APFS 隔离区支持免权限一键撤销；若目录缺失报错可一键重建骨架',
+      body: '<div class="loading-block"><div class="spinner"></div><div>正在读取清理事务清单…</div></div>',
+      actions: '<button class="btn ghost" id="modal-close-rec">关闭</button>',
+    });
+    $('#modal-close-rec').addEventListener('click', closeModal);
+
+    let overview;
+    try {
+      overview = await call('cleanHistoryList');
+    } catch (err) {
+      toast(`读取清理历史失败：${err.message}`);
+      closeModal();
+      return;
+    }
+
+    const batches = (overview && overview.batches) || [];
+    const qBytes = (overview && overview.totalSize) || 0;
+    const expiredCount = (overview && overview.expiredBatchCount) || 0;
+
+    const bodyHtml = `
+      <div class="recovery-summary">
+        <div>
+          <div style="font-weight:600;font-size:12.5px">隔离区当前暂存：${fmtBytes(qBytes)}</div>
+          <div class="apps-meta">${expiredCount > 0 ? `其中 ${expiredCount} 个批次已超过 7 天，可随时彻底释放磁盘空间` : '彻底释放后仍保留目录骨架急救清单'}</div>
+        </div>
+        <button class="btn danger" id="rec-purge-all" ${qBytes > 0 ? '' : 'disabled'}>清空隔离区释放空间</button>
+      </div>
+      <div id="rec-batches-wrap" style="max-height:360px;overflow-y:auto">
+        ${batches.length ? batches.map((b) => {
+          const ts = b.createdAt ? fmtDate(b.createdAt) : b.batchId;
+          const hasRestorable = (b.items || []).some((it) => it.storageMode !== 'cli' && it.status === 'active');
+          const hasQuarantine = b.storageMode === 'quarantine' && b.status !== 'purged' && b.status !== 'restored';
+          const brewCmd = (b.brewRemovedFormulae && b.brewRemovedFormulae.length)
+            ? `brew install ${b.brewRemovedFormulae.map((x) => x.name).join(' ')}`
+            : '';
+          return `
+            <div class="recovery-batch">
+              <div class="recovery-batch-head">
+                <div>
+                  <div style="font-weight:600;font-size:12px">批次 ${esc(b.batchId)} · ${esc(ts)}</div>
+                  <div class="apps-meta">${b.storageMode === 'trash' ? '废纸篓模式' : '隔离区模式'} · ${esc(b.summary || `${(b.items || []).length} 项`)} · ${fmtBytes(b.totalSize || 0)}</div>
+                </div>
+                <div class="recovery-batch-ops">
+                  ${hasRestorable ? `<button class="pip-op-btn" data-rec-restore-batch="${esc(b.batchId)}">一键撤销</button>` : ''}
+                  ${brewCmd ? `<button class="pip-op-btn" data-rec-copy-cmd="${esc(brewCmd)}">复制 Brew 重装命令</button>` : ''}
+                  <button class="pip-op-btn" data-rec-repair-batch="${esc(b.batchId)}" title="按记录重建缺失目录骨架与权限">急救重建目录</button>
+                  ${hasQuarantine ? `<button class="pip-op-btn danger" data-rec-purge-batch="${esc(b.batchId)}">彻底释放</button>` : ''}
+                </div>
+              </div>
+              <div class="recovery-items">
+                ${(b.items || []).map((it) => `
+                  <div class="recovery-item">
+                    <div style="min-width:0;flex:1">
+                      <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(it.originalPath)}">${esc((it.appName ? `${it.appName} · ` : '') + (it.originalPath.split('/').pop() || it.itemId))}</div>
+                      <div class="apps-meta mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.originalPath.replace(/^\/Users\/[^/]+/, '~'))}</div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                      <span class="apps-item-size">${fmtBytes(it.size || 0)}</span>
+                      ${it.status === 'restored' ? '<span class="badge green">已撤销</span>' : (it.status === 'purged' ? '<span class="badge gray">已释放</span>' : (it.storageMode !== 'cli' ? `<button class="pip-op-btn" data-rec-restore-item="${esc(it.entryId)}" data-rec-batch="${esc(b.batchId)}">撤销</button>` : '<span class="badge gray">CLI</span>'))}
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        }).join('') : '<div class="apps-meta" style="padding:24px;text-align:center">暂无清理历史记录</div>'}
+      </div>
+    `;
+
+    showModal({
+      title: '清理历史与急救恢复中心',
+      sub: `共 ${batches.length} 个历史批次`,
+      body: bodyHtml,
+      actions: '<button class="btn ghost" id="modal-close-rec">关闭</button>',
+    });
+    $('#modal-close-rec').addEventListener('click', closeModal);
+
+    const purgeAllBtn = $('#rec-purge-all');
+    if (purgeAllBtn) {
+      purgeAllBtn.addEventListener('click', async () => {
+        const r = await call('cleanPurgeQuarantine', { mode: 'all' });
+        toast(`已彻底释放 ${fmtBytes((r && r.reclaimedBytes) || 0)}`);
+        openCleanRecoveryModal();
+      });
+    }
+
+    const batchesWrap = $('#rec-batches-wrap');
+    if (batchesWrap) {
+      batchesWrap.addEventListener('click', async (e) => {
+        const copyBtn = e.target.closest('[data-rec-copy-cmd]');
+        if (copyBtn) {
+          await call('copy', { text: copyBtn.dataset.recCopyCmd });
+          toast('已复制重装命令到剪贴板');
+          return;
+        }
+        const rb = e.target.closest('[data-rec-restore-batch]');
+        if (rb) {
+          const r = await call('cleanRestoreBatch', { batchId: rb.dataset.recRestoreBatch, conflictPolicy: 'safeMerge' });
+          toast((r && r.messages && r.messages[0]) || '已执行撤销');
+          openCleanRecoveryModal();
+          loadCleanScan();
+          return;
+        }
+        const ri = e.target.closest('[data-rec-restore-item]');
+        if (ri) {
+          const r = await call('cleanRestoreBatch', { batchId: ri.dataset.recBatch, entryIds: [ri.dataset.recRestoreItem], conflictPolicy: 'safeMerge' });
+          toast((r && r.messages && r.messages[0]) || '已执行撤销');
+          openCleanRecoveryModal();
+          loadCleanScan();
+          return;
+        }
+        const rep = e.target.closest('[data-rec-repair-batch]');
+        if (rep) {
+          const r = await call('cleanFirstAidRepair', { batchId: rep.dataset.recRepairBatch });
+          if (r && r.suggestedFixCommand) {
+            await call('copy', { text: r.suggestedFixCommand });
+            toast(`${(r.messages && r.messages[0]) || '检测到权限异常'}（已复制修复命令到剪贴板）`);
+          } else {
+            toast((r && r.messages && r.messages[0]) || '目录骨架检查完成');
+          }
+          return;
+        }
+        const pb = e.target.closest('[data-rec-purge-batch]');
+        if (pb) {
+          const r = await call('cleanPurgeQuarantine', { mode: 'selected', batchIds: [pb.dataset.recPurgeBatch] });
+          toast(`已彻底释放 ${fmtBytes((r && r.reclaimedBytes) || 0)}`);
+          openCleanRecoveryModal();
+        }
+      });
+    }
   }
 
   /* ---------------- 事件 ---------------- */
@@ -3095,6 +3298,7 @@
       }
     });
 
+    $('#clean-history-btn').addEventListener('click', openCleanRecoveryModal);
     $('#clean-brew-modal').addEventListener('click', openCleanup);
 
     $('#clean-cats').addEventListener('click', (e) => {
@@ -3157,7 +3361,7 @@
       const appChk = e.target.closest('[data-clean-app-check]');
       if (appChk) {
         const appId = appChk.dataset.cleanAppCheck;
-        const appItems = state.clean.items.filter((x) => x.appId === appId);
+        const appItems = state.clean.items.filter((x) => cleanGroupKey(x) === appId);
         const nextChecked = cleanAppCheckState(appItems) !== 'checked';
         for (const it of appItems) {
           if (nextChecked) state.clean.selected.add(it.id);
@@ -3207,6 +3411,10 @@
       const id = chk ? chk.dataset.cleanCheck : (row ? row.dataset.cleanId : null);
       if (!id) return;
       const it = state.clean.items.find((x) => x.id === id);
+      if (it && it.isMountedImage) {
+        toast('该磁盘映像当前已挂载，请先推出后再清理');
+        return;
+      }
       const nextChecked = it ? cleanParentCheckState(it) !== 'checked' : !state.clean.selected.has(id);
       if (nextChecked) state.clean.selected.add(id);
       else state.clean.selected.delete(id);
