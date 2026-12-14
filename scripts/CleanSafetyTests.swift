@@ -145,12 +145,43 @@ func runCleanSafetyTests() throws {
     _ = mgr.purgeBatches(batchIds: [batch.batchId]) { _ in }
     try? fm.removeItem(atPath: "\(mgr.historyRoot)/\(batch.batchId).json")
     print("✓ testQuarantineRestoreSafeMergeAndFirstAidRepair")
+
+    // 6. 验证 SQLite WAL 活跃探针：近期 -wal 必须被拦截，过期 -wal 不误报
+    let walDir = sandboxRoot.appendingPathComponent("sqlite-wal-test")
+    try fm.createDirectory(at: walDir, withIntermediateDirectories: true)
+    let walFile = walDir.appendingPathComponent("Cookies.sqlite-wal")
+    try Data([0x01, 0x02]).write(to: walFile)
+    check(guarder.hasActiveSQLiteWAL(in: walDir.path, withinSeconds: 120), "fresh -wal must be detected as active")
+    try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: walFile.path)
+    check(!guarder.hasActiveSQLiteWAL(in: walDir.path, withinSeconds: 120), "stale -wal should not block")
+    print("✓ testSQLiteWALActiveBlocksClean")
+
+    // 7. 验证 Downloads 语义分类映射与 Brew 核心基线保护名单
+    check(CleanCore.classifyDownloadSubType(entry: "App.dmg", isDir: false).subType == "installer", ".dmg must map to installer")
+    check(CleanCore.classifyDownloadSubType(entry: "bundle.tar.gz", isDir: false).subType == "archive", ".gz must map to archive")
+    check(CleanCore.classifyDownloadSubType(entry: "MyFolder", isDir: true).subType == "folder", "dir must map to folder")
+    check(ActionRunner.shared.isProtectedFromAutoremove("python@3.12"), "python@3.12 must be protected")
+    check(ActionRunner.shared.isProtectedFromAutoremove("openssl@3"), "openssl@3 must be protected")
+    check(ActionRunner.shared.isProtectedFromAutoremove("ca-certificates"), "ca-certificates must be protected")
+    check(ActionRunner.shared.isProtectedFromAutoremove("node"), "node must be protected")
+    print("✓ testDownloadSubTypeAndBrewProtection")
+
+    // 8. 验证 .icloud 无数据云占位符保护：本地体积计为 0B 且标记 containsSocketOrDataless
+    let icloudDir = sandboxRoot.appendingPathComponent("icloud-placeholder-test")
+    try fm.createDirectory(at: icloudDir, withIntermediateDirectories: true)
+    let placeholder = icloudDir.appendingPathComponent(".notes.txt.icloud")
+    try Data(repeating: 0xEE, count: 4096).write(to: placeholder)
+    let icloudRes = FastAPFSScanner.shared.scanDirectory(at: icloudDir.path)
+    check(icloudRes.datalessFileCount == 1, "datalessFileCount must be 1")
+    check(icloudRes.containsSocketOrDataless, "must flag containsSocketOrDataless for .icloud placeholder")
+    check(icloudRes.totalAllocatedSize == 0, ".icloud placeholder must count as 0B")
+    print("✓ testICloudDatalessPlaceholderProtection")
 }
 
 @main
 struct CleanSafetyTestRunner {
     static func main() throws {
         try runCleanSafetyTests()
-        print("ALL 5 CLEAN SAFETY REGRESSION TESTS PASSED")
+        print("ALL 8 CLEAN SAFETY REGRESSION TESTS PASSED")
     }
 }

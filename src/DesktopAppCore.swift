@@ -2232,3 +2232,96 @@ private final class SparkleAppcastParser: NSObject, XMLParserDelegate {
         currentText = ""
     }
 }
+
+// MARK: - 6.14 流式并发体积统计与卸载预览并发计量扩展
+
+extension DesktopAppCore {
+
+    /// 5 并发 + FastAPFSScanner + CleanScanCache + 100ms 节流流式推送（替换原 computeSizes）
+    func computeSizesProgressive(
+        for apps: [DesktopAppInfo],
+        token: ScanCancellationToken,
+        force: Bool = false,
+        onBatch: @escaping (_ done: Int, _ total: Int, _ partialSizes: [String: Int64]) -> Void
+    ) -> [String: Int64] {
+        let total = apps.count
+        guard total > 0 else { return [:] }
+
+        let lock = NSLock()
+        var results: [String: Int64] = [:]
+        var pending: [String: Int64] = [:]
+        var finished = 0
+        var lastEmit = Date().timeIntervalSince1970
+
+        let queue = OperationQueue()
+        queue.name = "com.brewmanager.desktop.sizepool"
+        queue.maxConcurrentOperationCount = 5
+        queue.qualityOfService = .userInitiated
+
+        for app in apps {
+            queue.addOperation {
+                guard !token.isCancelled else { return }
+                FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+                let size = FastAPFSScanner.shared.fastDirectorySize(
+                    at: app.path,
+                    token: token,
+                    useCache: !force
+                )
+                guard !token.isCancelled else { return }
+
+                var emitBatch: (Int, [String: Int64])?
+                lock.lock()
+                results[app.id] = size
+                pending[app.id] = size
+                finished += 1
+                let now = Date().timeIntervalSince1970
+                if finished == total || pending.count >= 6 || (now - lastEmit) >= 0.10 {
+                    lastEmit = now
+                    emitBatch = (finished, pending)
+                    pending.removeAll(keepingCapacity: true)
+                }
+                lock.unlock()
+
+                if let (doneNow, batch) = emitBatch {
+                    onBatch(doneNow, total, batch)
+                }
+            }
+        }
+        queue.waitUntilAllOperationsAreFinished()
+        return token.isCancelled ? [:] : results
+    }
+
+    /// 卸载预览并发计量：在 discoverArtifacts 构造路径列表（先填 size = 0）后统一 5 并发高速填充体积
+    func fillArtifactSizesConcurrently(_ items: inout [DesktopAppArtifactItem]) {
+        guard !items.isEmpty else { return }
+        let snapshot = items
+        var sizes = [Int64](repeating: 0, count: snapshot.count)
+        let lock = NSLock()
+
+        let pool = OperationQueue()
+        pool.name = "com.brewmanager.desktop.artifactsize"
+        pool.maxConcurrentOperationCount = 5
+        pool.qualityOfService = .userInitiated
+
+        for (idx, item) in snapshot.enumerated() where item.kind != "pkg-receipt" {
+            pool.addOperation {
+                FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+                let sz = FastAPFSScanner.shared.fastDirectorySize(
+                    at: item.path,
+                    token: nil,
+                    useCache: true,
+                    maxEntries: 500_000,
+                    maxDepth: 24
+                )
+                lock.lock()
+                sizes[idx] = sz
+                lock.unlock()
+            }
+        }
+        pool.waitUntilAllOperationsAreFinished()
+
+        for i in items.indices where items[i].kind != "pkg-receipt" {
+            items[i].size = sizes[i]
+        }
+    }
+}

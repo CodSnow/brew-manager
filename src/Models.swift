@@ -298,6 +298,16 @@ struct CleanChildItem: Codable {
     var skipReason: String?
 }
 
+/// 流式扫描阶段事件（通过 window.__brew.stream 推送至前端，首屏 <150ms）
+struct CleanScanStreamEvent: Codable {
+    var phase: String               // "skeleton" | "item" | "progress" | "cancelled"
+    var generation: UInt64
+    var done: Int
+    var total: Int
+    var item: CleanCategoryItem?
+    var skeletonItems: [CleanCategoryItem]?
+}
+
 /// 垃圾清理扫描汇总
 struct CleanScanOverview: Codable {
     var items: [CleanCategoryItem]
@@ -309,6 +319,13 @@ struct CleanScanOverview: Codable {
     var quarantineBatchCount: Int   // 隔离区可撤销批次数
     var expiredQuarantineCount: Int // 超过 7 天提醒清空的批次数
     var hasFullDiskAccess: Bool     // 是否具备 FDA（用于提示废纸篓直回能力）
+    var permissionDeniedCount: Int     // 遇到 EACCES/EPERM 无法读取的目录数（诚实标注，不静默报 0B）
+    var permissionDeniedPaths: [String]// 受限目录样本路径（最多 20 条）
+    var datalessFileCount: Int         // 跳过的 iCloud/FileProvider 无数据云文件数（本地按 0B 计）
+    var sharedCloneBytes: Int64        // 与其他 APFS 克隆共享的字节数（防体积虚高误导）
+    var downloadsIncluded: Bool        // 本次扫描是否已包含 ~/Downloads（支持懒加载防 TCC 弹窗）
+    var scanDurationMs: Int            // 本次扫描总耗时（毫秒）
+    var scanGeneration: UInt64         // 单调递增扫描代数（前端丢弃过期流消息）
 }
 
 /// Docker 镜像

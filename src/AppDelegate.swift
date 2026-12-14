@@ -14,6 +14,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var pipEnvironmentsCache: [PipEnvironment] = []
     private var desktopAppsCache: [DesktopAppInfo] = []
 
+    private var cachedBrewVersion: String?
+    private let scanTokenLock = NSLock()
+    private var brewSizeGeneration: UInt64 = 0
+    private var activeBrewSizeToken: ScanCancellationToken?
+    private var desktopSizeGeneration: UInt64 = 0
+    private var activeDesktopSizeToken: ScanCancellationToken?
+
     /// 调试用：--screenshot <path> 启动后自动截取界面并退出
     var screenshotPath: String?
     /// 调试用：截图前执行的 JavaScript
@@ -22,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // MARK: - 生命周期
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        FastAPFSScanner.configureProcessDatalessProtection()
+        CleanScanCache.shared.startWatching()
         buildMenu()
         buildWindow()
         loadUI()
@@ -214,6 +223,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             performScan(id: id, args: args)
         case "computeSizes":
             performSizes(id: id, args: args)
+        case "cancelBrewSizes":
+            cancelActiveBrewSizeScan()
+            resolve(id, ["ok": true])
+        case "cancelDesktopSizes":
+            cancelActiveDesktopSizeScan()
+            resolve(id, ["ok": true])
         case "previewUninstall":
             previewUninstall(id: id, args: args)
         case "uninstall":
@@ -261,7 +276,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         case "desktopAppUpgrade":
             performDesktopAppUpgrade(id: id, args: args)
         case "cleanScan":
-            performCleanScan(id: id)
+            performCleanScan(id: id, args: args)
+        case "cleanCancelScan":
+            CleanCore.shared.cancelCurrentScan()
+            resolve(id, ["ok": true])
         case "cleanListChildren":
             performCleanListChildren(id: id, args: args)
         case "cleanExecute":
@@ -306,28 +324,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     // MARK: - 扫描
 
+    private func cancelActiveBrewSizeScan() {
+        scanTokenLock.lock()
+        activeBrewSizeToken?.cancel()
+        scanTokenLock.unlock()
+    }
+
+    private func cancelActiveDesktopSizeScan() {
+        scanTokenLock.lock()
+        activeDesktopSizeToken?.cancel()
+        scanTokenLock.unlock()
+    }
+
     private func performScan(id: String, args: [String: Any] = [:]) {
         let force = args["force"] as? Bool ?? false
+        let fastFirst = args["fastFirst"] as? Bool ?? true
         let prevByName = force ? [:] : (snapshot?.byName ?? [:])
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+
+            // 阶段 1：零 Ruby 冷启动极速首屏，先将本地包列表与初始依赖簇通过 stream 推出
+            if fastFirst && prevByName.isEmpty {
+                let skeletonSnap = self.scanner.scanFastLocalSkeleton()
+                let skeletonClusters = self.scanner.buildClustersFast(from: skeletonSnap)
+                self.stream(id, [
+                    "phase": "skeleton",
+                    "packages": Self.toJSONable(skeletonSnap.packages),
+                    "clusters": Self.toJSONable(skeletonClusters)
+                ])
+            }
+
+            // 阶段 2：完整 brew 元数据融合（desc / homepage / outdated / caveats / pkgutilIDs）
             do {
                 var snap = try self.scanner.scan()
-                if !prevByName.isEmpty {
-                    for i in snap.packages.indices {
-                        let name = snap.packages[i].name
-                        if let prev = prevByName[name], prev.version == snap.packages[i].version {
-                            if prev.size >= 0 {
-                                snap.packages[i].size = prev.size
-                                snap.packages[i].sizeMethod = prev.sizeMethod
-                            }
-                            if snap.packages[i].icon == nil, prev.icon != nil {
-                                snap.packages[i].icon = prev.icon
-                            }
+                for i in snap.packages.indices {
+                    let name = snap.packages[i].name
+                    if let prev = prevByName[name], prev.version == snap.packages[i].version {
+                        if prev.size >= 0 {
+                            snap.packages[i].size = prev.size
+                            snap.packages[i].sizeMethod = prev.sizeMethod
+                        }
+                        if snap.packages[i].icon == nil, prev.icon != nil {
+                            snap.packages[i].icon = prev.icon
+                        }
+                    } else if snap.packages[i].size < 0, snap.packages[i].kind == "formula" {
+                        let dir = snap.packages[i].path.isEmpty
+                            ? "\(BrewCore.shared.cellar)/\(name)"
+                            : snap.packages[i].path
+                        if let hit = CleanScanCache.shared.lookup(path: dir) {
+                            snap.packages[i].size = hit.totalAllocatedSize
+                            snap.packages[i].sizeMethod = "cellar"
                         }
                     }
                 }
-                let clusters = self.scanner.buildClusters(from: snap)
+                let clusters = self.scanner.buildClustersFast(from: snap)
                 self.snapshot = snap
                 self.clusters = clusters
                 let overview = self.buildOverview(snap)
@@ -349,15 +401,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         let force = args["force"] as? Bool ?? false
         let targets = force ? snap.packages : snap.packages.filter { $0.size < 0 }
+
+        scanTokenLock.lock()
+        activeBrewSizeToken?.cancel()
+        brewSizeGeneration += 1
+        let gen = brewSizeGeneration
+        let token = ScanCancellationToken(generation: gen)
+        activeBrewSizeToken = token
+        scanTokenLock.unlock()
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let results: [String: (Int64, String)]
-            if targets.isEmpty {
-                results = [:]
-            } else {
-                results = self.scanner.computeSizes(for: targets) { done, total in
-                    self.stream(id, ["done": done, "total": total])
+            let batchRes = self.scanner.computeSizesProgressive(
+                for: targets,
+                fullSnapshot: snap,
+                token: token,
+                force: force
+            ) { update in
+                if let payload = Self.toJSONable(update) as? [String: Any] {
+                    self.stream(id, payload)
                 }
+            }
+
+            self.scanTokenLock.lock()
+            let stillLatest = (self.brewSizeGeneration == gen) && !batchRes.wasCancelled
+            self.scanTokenLock.unlock()
+            guard stillLatest else {
+                self.resolve(id, ["cancelled": true])
+                return
             }
 
             var updated = snap
@@ -365,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             var plainMethods: [String: String] = [:]
             for i in updated.packages.indices {
                 let name = updated.packages[i].name
-                if let result = results[name] {
+                if let result = batchRes.sizes[name] {
                     updated.packages[i].size = result.0
                     updated.packages[i].sizeMethod = result.1
                 }
@@ -375,35 +446,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 }
             }
             self.snapshot = updated
-            let clusters = self.scanner.buildClusters(from: updated)
-            self.clusters = clusters
-            let overview = self.buildOverview(updated)
+            self.clusters = batchRes.clusters
+            let overview = self.buildOverview(
+                updated,
+                cellarSizeOverride: batchRes.cellarSize,
+                caskroomSizeOverride: batchRes.caskroomSize
+            )
 
             self.resolve(id, [
                 "sizes": plainSizes,
                 "methods": plainMethods,
-                "clusters": Self.toJSONable(clusters),
+                "clusters": Self.toJSONable(batchRes.clusters),
                 "overview": Self.toJSONable(overview)
             ])
         }
     }
 
-    private func buildOverview(_ snap: ScanSnapshot) -> Overview {
+    private func buildOverview(
+        _ snap: ScanSnapshot,
+        cellarSizeOverride: Int64? = nil,
+        caskroomSizeOverride: Int64? = nil
+    ) -> Overview {
         let packages = snap.packages
-        let brewVersion = (try? BrewCore.shared.run(["--version"], timeout: 30))?
-            .stdout.split(separator: "\n").first.map(String.init) ?? ""
+        if cachedBrewVersion == nil {
+            cachedBrewVersion = (try? BrewCore.shared.run(["--version"], timeout: 15))?
+                .stdout.split(separator: "\n").first.map(String.init) ?? ""
+        }
+
+        let cellarSize = cellarSizeOverride
+            ?? Scanner.directorySizeFast(BrewCore.shared.cellar, useCache: true)
+        let caskroomSize = caskroomSizeOverride
+            ?? Scanner.directorySizeFast(BrewCore.shared.caskroom, useCache: true)
+        let cacheSize = Scanner.directorySizeFast(BrewCore.shared.cacheDir, useCache: true)
 
         return Overview(
             formulaCount: packages.filter { $0.kind == "formula" }.count,
             caskCount: packages.filter { $0.kind == "cask" }.count,
             totalSize: packages.reduce(Int64(0)) { $0 + max(0, $1.size) },
-            cellarSize: Scanner.directorySize(BrewCore.shared.cellar),
-            caskroomSize: Scanner.directorySize(BrewCore.shared.caskroom),
-            cacheSize: Scanner.directorySize(BrewCore.shared.cacheDir),
+            cellarSize: cellarSize,
+            caskroomSize: caskroomSize,
+            cacheSize: cacheSize,
             outdatedCount: packages.filter { $0.outdated }.count,
             leafCount: packages.filter { $0.isLeaf }.count,
             requestedCount: packages.filter { $0.requested }.count,
-            brewVersion: brewVersion,
+            brewVersion: cachedBrewVersion ?? "",
             prefix: BrewCore.shared.prefix,
             scannedAt: Date().timeIntervalSince1970,
             sizeReady: packages.allSatisfy { $0.size >= 0 }
@@ -441,6 +527,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             },
             completion: { [weak self] code in
                 guard let self else { return }
+                CleanScanCache.shared.invalidatePaths([
+                    BrewCore.shared.cellar,
+                    BrewCore.shared.caskroom,
+                    BrewCore.shared.cacheDir
+                ])
                 self.done(id, code)
                 self.resolve(id, ["code": code])
             }
@@ -480,6 +571,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             },
             completion: { [weak self] code in
                 guard let self else { return }
+                CleanScanCache.shared.invalidatePaths([
+                    BrewCore.shared.cellar,
+                    BrewCore.shared.caskroom,
+                    BrewCore.shared.cacheDir
+                ])
                 self.done(id, code)
                 self.resolve(id, ["code": code])
             }
@@ -491,7 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func performNpmOverview(id: String) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            self.resolve(id, Self.toJSONable(NpmCore.shared.overview()))
+            self.resolve(id, Self.toJSONable(NpmCore.shared.overviewFast()))
         }
     }
 
@@ -664,17 +760,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func performDesktopAppsSizes(id: String, args: [String: Any] = [:]) {
         let force = args["force"] as? Bool ?? false
         let targets = force ? desktopAppsCache : desktopAppsCache.filter { $0.size < 0 }
+
+        scanTokenLock.lock()
+        activeDesktopSizeToken?.cancel()
+        desktopSizeGeneration += 1
+        let gen = desktopSizeGeneration
+        let token = ScanCancellationToken(generation: gen)
+        activeDesktopSizeToken = token
+        scanTokenLock.unlock()
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let sizes: [String: Int64]
-            if targets.isEmpty {
-                sizes = [:]
-            } else {
-                sizes = DesktopAppCore.shared.computeSizes(for: targets) { done, total in
-                    self.stream(id, ["done": done, "total": total])
-                }
+            let sizes = DesktopAppCore.shared.computeSizesProgressive(
+                for: targets,
+                token: token,
+                force: force
+            ) { done, total, partial in
+                self.stream(id, [
+                    "generation": gen,
+                    "done": done,
+                    "total": total,
+                    "partialSizes": partial
+                ])
             }
+
             DispatchQueue.main.async {
+                self.scanTokenLock.lock()
+                let stillLatest = (self.desktopSizeGeneration == gen) && !token.isCancelled
+                self.scanTokenLock.unlock()
+                guard stillLatest else {
+                    self.resolve(id, ["cancelled": true])
+                    return
+                }
+
                 var allSizes: [String: Int64] = [:]
                 for i in self.desktopAppsCache.indices {
                     let appId = self.desktopAppsCache[i].id
@@ -741,6 +859,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self?.stream(id, ["line": line])
         }, completion: { [weak self] code in
             guard let self else { return }
+            CleanScanCache.shared.invalidatePaths([
+                "/Applications",
+                NSHomeDirectory() + "/Applications",
+                BrewCore.shared.caskroom
+            ])
             self.done(id, code)
             self.resolve(id, ["code": code])
         })
@@ -775,13 +898,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     // MARK: - 综合垃圾清理
 
-    private func performCleanScan(id: String) {
+    private func performCleanScan(id: String, args: [String: Any] = [:]) {
         let brewSnap = snapshot
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let overview = CleanCore.shared.scan(brewSnapshot: brewSnap)
-            self.resolve(id, Self.toJSONable(overview))
-        }
+        let includeDownloads = args["includeDownloads"] as? Bool ?? false
+        CleanCore.shared.scanProgressive(
+            brewSnapshot: brewSnap,
+            includeDownloads: includeDownloads,
+            onEvent: { [weak self] event in
+                guard let self else { return }
+                if let payload = Self.toJSONable(event) as? [String: Any] {
+                    self.stream(id, payload)
+                }
+            },
+            completion: { [weak self] overview, cancelled in
+                guard let self else { return }
+                if cancelled || overview == nil {
+                    self.resolve(id, ["cancelled": true])
+                    return
+                }
+                self.resolve(id, Self.toJSONable(overview!))
+            }
+        )
     }
 
     private func performCleanListChildren(id: String, args: [String: Any]) {
@@ -791,7 +928,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let children = CleanCore.shared.listChildren(parentId: parentId)
+            let children = CleanCore.shared.listChildrenFast(parentId: parentId)
             self.resolve(id, ["children": Self.toJSONable(children)])
         }
     }
@@ -1000,6 +1137,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             onLine: { [weak self] line in self?.stream(id, ["line": line]) },
             completion: { [weak self] code in
                 guard let self else { return }
+                CleanScanCache.shared.invalidatePaths([
+                    BrewCore.shared.cellar,
+                    BrewCore.shared.caskroom,
+                    BrewCore.shared.cacheDir
+                ])
                 self.done(id, code)
                 self.resolve(id, ["code": code])
             }
@@ -1012,6 +1154,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             onLine: { [weak self] line in self?.stream(id, ["line": line]) },
             completion: { [weak self] code in
                 guard let self else { return }
+                CleanScanCache.shared.invalidatePaths([
+                    BrewCore.shared.cellar,
+                    BrewCore.shared.caskroom,
+                    BrewCore.shared.cacheDir
+                ])
                 self.done(id, code)
                 self.resolve(id, ["code": code])
             }

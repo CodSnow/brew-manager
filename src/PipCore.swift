@@ -145,12 +145,13 @@ final class PipCore {
             }
         }
 
+        let sizeMap = buildSitePackagesSizeMap(at: sitePackages)
         var packages: [PipPackageInfo] = []
         for item in raw {
             guard let name = item["name"] as? String else { continue }
             let version = item["version"] as? String ?? ""
             let installer = installerMap[normalize(name)] ?? "unknown"
-            let size = packageSize(sitePackages: sitePackages, name: name)
+            let size = sizeMap[normalize(name)] ?? 0
 
             var uninstallable = true
             var reason = ""
@@ -333,5 +334,106 @@ final class PipCore {
             }
         }
         return 0
+    }
+}
+
+// MARK: - 6.14 单遍 site-packages 体积聚合引擎（消除 O(P × E) 重复列目录）
+
+extension PipCore {
+
+    /// 单遍扫描整个 site-packages 目录，构建 O(1) 包名 → 精确物理体积查找表，
+    /// 并读取 .dist-info/top_level.txt 精准还原异名模块（如 Pillow -> PIL、PyYAML -> yaml）。
+    func buildSitePackagesSizeMap(at sitePackages: String, token: ScanCancellationToken? = nil) -> [String: Int64] {
+        FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+        let fm = FileManager.default
+
+        // 1. 单遍 getattrlistbulk 扫描 site-packages，顺带拿到全部一级目录与 .py/.so 模块体积
+        let scanRes = FastAPFSScanner.shared.scanDirectory(
+            at: sitePackages,
+            token: token,
+            maxEntries: 800_000,
+            maxDepth: 24,
+            collectTopLevelChildren: true
+        )
+        guard !scanRes.wasCancelled else { return [:] }
+
+        var sizeByNormEntry: [String: Int64] = [:]
+        sizeByNormEntry.reserveCapacity(scanRes.topLevelChildren.count)
+        var distInfoEntries: [TopLevelChildMetric] = []
+
+        for child in scanRes.topLevelChildren {
+            let name = child.name
+            if name.hasSuffix(".dist-info") {
+                distInfoEntries.append(child)
+                continue
+            }
+            if name.hasSuffix(".egg-info") || name.hasSuffix(".egg-link") || name == "__pycache__" {
+                continue
+            }
+            let stem = stripPythonModuleSuffix(name)
+            let norm = normalizePipKey(stem)
+            sizeByNormEntry[norm, default: 0] += child.allocatedSize
+        }
+
+        // 2. 结合每个 .dist-info 的 top_level.txt 汇总精准包体积（包含 dist-info 自身元数据体积）
+        var packageSizes: [String: Int64] = sizeByNormEntry
+        for dist in distInfoEntries {
+            guard token?.isCancelled != true else { break }
+            let pkgKey = extractDistInfoPackageKey(dist.name)
+            let topLevelPath = (dist.path as NSString).appendingPathComponent("top_level.txt")
+
+            if let data = fm.contents(atPath: topLevelPath),
+               let text = String(data: data, encoding: .utf8) {
+                var sum = dist.allocatedSize
+                var matched = Set<String>()
+                for line in text.split(separator: "\n") {
+                    let mod = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !mod.isEmpty else { continue }
+                    let topSeg = mod.split(separator: "/").first.map(String.init) ?? mod
+                    let normMod = normalizePipKey(topSeg)
+                    if matched.insert(normMod).inserted, let modSize = sizeByNormEntry[normMod] {
+                        sum += modSize
+                    }
+                }
+                if sum > dist.allocatedSize {
+                    packageSizes[pkgKey] = sum
+                } else if let direct = sizeByNormEntry[pkgKey] {
+                    packageSizes[pkgKey] = direct + dist.allocatedSize
+                }
+            } else if let direct = sizeByNormEntry[pkgKey] {
+                packageSizes[pkgKey] = direct + dist.allocatedSize
+            }
+        }
+
+        return packageSizes
+    }
+
+    private func normalizePipKey(_ raw: String) -> String {
+        raw.lowercased().replacingOccurrences(of: "_", with: "-")
+    }
+
+    private func stripPythonModuleSuffix(_ entry: String) -> String {
+        if entry.hasSuffix(".py") {
+            return String(entry.dropLast(3))
+        }
+        if let dotRange = entry.range(of: ".cpython-") {
+            return String(entry[..<dotRange.lowerBound])
+        }
+        if entry.hasSuffix(".so") {
+            return String(entry.dropLast(3))
+        }
+        return entry
+    }
+
+    private func extractDistInfoPackageKey(_ distInfoName: String) -> String {
+        let base = distInfoName.replacingOccurrences(of: ".dist-info", with: "")
+        let comps = base.split(separator: "-").map(String.init)
+        var cut = comps.count
+        for (i, c) in comps.enumerated() where c.first?.isNumber == true {
+            cut = i
+            break
+        }
+        let rawName = cut > 0 ? comps[0..<cut].joined(separator: "-") : base
+        return normalizePipKey(rawName)
     }
 }

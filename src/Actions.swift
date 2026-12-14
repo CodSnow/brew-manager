@@ -67,7 +67,7 @@ final class ActionRunner {
     ]
 
     /// 自动清理比手动卸载更保守：基础共享库与运行时一并跳过
-    private func isProtectedFromAutoremove(_ name: String) -> Bool {
+    func isProtectedFromAutoremove(_ name: String) -> Bool {
         protectedBaseline.contains(name) || protectedPrefixes.contains { name.hasPrefix($0) }
     }
 
@@ -342,11 +342,6 @@ final class ActionRunner {
             remaining.subtract(leaves)
         }
         return ordered
-    }
-
-    private func autoremoveCandidates() -> [String] {
-        guard let result = try? core.run(["autoremove", "-n"], timeout: 180), result.succeeded else { return [] }
-        return parseAutoremove(result.combined)
     }
 
     /// 从 `brew cleanup -n` 输出中估算实际可释放大小（解析行尾 `(123.4MB)` 等体积）

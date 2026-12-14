@@ -465,84 +465,12 @@ final class CleanSafetyGuard {
         maxEntries: Int = 60_000,
         maxDepth: Int = 12
     ) -> DirectoryMetrics {
-        let rootURL = URL(fileURLWithPath: path).standardizedFileURL
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir) else {
-            return DirectoryMetrics(totalSize: 0, latestLeafModifiedAt: nil, leafFileCount: 0, containsSocketOrDataless: false, hitScanLimit: false)
-        }
-
-        if isDangerousFileObject(rootURL.path) {
-            return DirectoryMetrics(totalSize: 0, latestLeafModifiedAt: nil, leafFileCount: 0, containsSocketOrDataless: true, hitScanLimit: false)
-        }
-
-        if !isDir.boolValue {
-            let v = try? rootURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey])
-            let sz = Int64(v?.totalFileAllocatedSize ?? v?.fileAllocatedSize ?? v?.fileSize ?? 0)
-            let mtime = (v?.contentModificationDate ?? v?.creationDate)?.timeIntervalSince1970
-            return DirectoryMetrics(totalSize: sz, latestLeafModifiedAt: mtime, leafFileCount: 1, containsSocketOrDataless: false, hitScanLimit: false)
-        }
-
-        let keys: [URLResourceKey] = [
-            .isDirectoryKey, .isSymbolicLinkKey, .isAliasFileKey,
-            .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey,
-            .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey
-        ]
-        guard let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: keys, options: []) else {
-            return DirectoryMetrics(totalSize: 0, latestLeafModifiedAt: nil, leafFileCount: 0, containsSocketOrDataless: false, hitScanLimit: true)
-        }
-
-        var totalSize: Int64 = 0
-        var maxLeafMtime: Double? = nil
-        var leafCount = 0
-        var scanned = 0
-        var hasDanger = false
-        var hitLimit = false
-        let rootDepth = rootURL.pathComponents.count
-
-        for case let fileURL as URL in enumerator {
-            scanned += 1
-            if scanned > maxEntries {
-                hitLimit = true
-                break
-            }
-
-            let depth = fileURL.pathComponents.count - rootDepth
-            if depth > maxDepth {
-                enumerator.skipDescendants()
-                hitLimit = true
-                continue
-            }
-
-            if isDangerousFileObject(fileURL.path) {
-                hasDanger = true
-                enumerator.skipDescendants()
-                continue
-            }
-
-            let vals = try? fileURL.resourceValues(forKeys: Set(keys))
-            if vals?.isDirectory == true {
-                continue
-            }
-
-            leafCount += 1
-            let sz = Int64(vals?.totalFileAllocatedSize ?? vals?.fileAllocatedSize ?? vals?.fileSize ?? 0)
-            totalSize += sz
-            if let mtime = vals?.contentModificationDate?.timeIntervalSince1970 {
-                if let cur = maxLeafMtime {
-                    if mtime > cur { maxLeafMtime = mtime }
-                } else {
-                    maxLeafMtime = mtime
-                }
-            }
-        }
-
-        return DirectoryMetrics(
-            totalSize: totalSize,
-            latestLeafModifiedAt: maxLeafMtime,
-            leafFileCount: leafCount,
-            containsSocketOrDataless: hasDanger,
-            hitScanLimit: hitLimit
-        )
+        FastAPFSScanner.shared.scanDirectory(
+            at: path,
+            maxEntries: maxEntries,
+            maxDepth: maxDepth,
+            collectTopLevelChildren: false
+        ).toDirectoryMetrics()
     }
 
     // MARK: - 闸门 5：增强型应用身份解析

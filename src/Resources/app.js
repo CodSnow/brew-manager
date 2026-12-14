@@ -289,7 +289,15 @@
     setStatus(isInitial ? '正在读取 Homebrew 数据…' : '正在同步软件列表…', 'busy');
 
     try {
-      const data = await call('scan', { force });
+      const data = await call('scan', { force }, (ev) => {
+        if (ev && ev.phase === 'skeleton' && Array.isArray(ev.packages)) {
+          state.packages = ev.packages;
+          state.clusters = ev.clusters || [];
+          setListLoading(targetList, false);
+          renderAll({ animateRemove });
+          setStatus(`已加载本地骨架（${state.packages.length} 个），正在同步 Homebrew 元数据…`, 'busy');
+        }
+      });
       state.packages = data.packages || [];
       state.clusters = data.clusters || [];
       state.overview = data.overview || {};
@@ -315,12 +323,26 @@
     $('#size-progress-text').textContent = '统计占用…';
     try {
       const data = await call('computeSizes', { force }, (payload) => {
-        if (payload && payload.done) {
+        if (!payload) return;
+        if (payload.partialSizes) {
+          for (const pkg of state.packages) {
+            if (payload.partialSizes[pkg.name] != null) pkg.size = payload.partialSizes[pkg.name];
+            if (payload.partialMethods && payload.partialMethods[pkg.name] != null) {
+              pkg.sizeMethod = payload.partialMethods[pkg.name];
+            }
+          }
+        }
+        if (Array.isArray(payload.clusters)) {
+          state.clusters = payload.clusters;
+        }
+        if (payload.done) {
           const pct = Math.round((payload.done / payload.total) * 100);
           $('#size-progress-fill').style.width = `${pct}%`;
           $('#size-progress-text').textContent = `${payload.done}/${payload.total}`;
+          renderAll();
         }
       });
+      if (data && data.cancelled) return;
       if (data.sizes) {
         for (const pkg of state.packages) {
           if (data.sizes[pkg.name] != null) pkg.size = data.sizes[pkg.name];
@@ -1394,10 +1416,18 @@
       if (needSizeCount > 0 || force) {
         setStatus(`正在统计桌面应用占用…`, 'busy');
         const sizeRes = await call('desktopAppsSizes', { force }, (payload) => {
-          if (payload && payload.done) {
+          if (!payload) return;
+          if (payload.partialSizes) {
+            for (const app of state.apps.list) {
+              if (payload.partialSizes[app.id] != null) app.size = payload.partialSizes[app.id];
+            }
+            renderDesktopApps();
+          }
+          if (payload.done) {
             setStatus(`正在统计桌面应用占用 ${payload.done}/${payload.total}…`, 'busy');
           }
         });
+        if (sizeRes && sizeRes.cancelled) return;
         if (sizeRes && sizeRes.sizes) {
           for (const app of state.apps.list) {
             if (sizeRes.sizes[app.id] != null) app.size = sizeRes.sizes[app.id];
@@ -2466,16 +2496,46 @@
   }
 
   async function loadCleanScan(opts = {}) {
-    const { animateRemove = false } = opts;
+    const { animateRemove = false, includeDownloads = false } = opts;
+    const wantDownloads = Boolean(includeDownloads || state.clean.cat === 'downloads' || state.clean.downloadsIncluded);
+    if (state.clean.scanning) {
+      call('cleanCancelScan').catch(() => {});
+    }
+    state.clean.scanning = true;
     const body = $('#clean-table-body');
     const isInitial = !state.clean.loaded;
-    setListLoading(body, true, isInitial ? '正在扫描所有应用、浏览器、系统与下载缓存…' : '正在刷新垃圾清理列表…');
+    setListLoading(body, true, isInitial ? '正在扫描所有应用、浏览器与系统缓存…' : '正在刷新垃圾清理列表…');
     setStatus('正在扫描可清理缓存与孤立依赖…', 'busy');
     try {
-      const data = await call('cleanScan');
+      let streamGen = 0;
+      const data = await call('cleanScan', { includeDownloads: wantDownloads }, (ev) => {
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.generation && ev.generation < streamGen) return;
+        if (ev.generation) streamGen = ev.generation;
+        if (ev.phase === 'skeleton' && Array.isArray(ev.skeletonItems)) {
+          state.clean.items = ev.skeletonItems;
+          state.clean.loaded = true;
+          setListLoading(body, false);
+          renderCleanView();
+          setStatus(`发现 ${ev.total || ev.skeletonItems.length} 项候选，正在并发计量…`, 'busy');
+        } else if (ev.phase === 'progress') {
+          setStatus(`正在并发计量 (${ev.done || 0}/${ev.total || 0})…`, 'busy');
+        }
+      });
+      if (data && data.cancelled) {
+        return;
+      }
       const items = data.items || [];
       state.clean.items = items;
       state.clean.brewSkipped = data.brewSkipped || [];
+      state.clean.downloadsIncluded = Boolean(data.downloadsIncluded);
+      state.clean.diagnostics = {
+        permissionDeniedCount: data.permissionDeniedCount || 0,
+        permissionDeniedPaths: data.permissionDeniedPaths || [],
+        datalessFileCount: data.datalessFileCount || 0,
+        sharedCloneBytes: data.sharedCloneBytes || 0,
+        scanDurationMs: data.scanDurationMs || 0
+      };
       state.clean.loaded = true;
       state.clean.selected.clear();
       state.clean.expanded.clear();
@@ -2483,7 +2543,20 @@
       state.clean.children = {};
       state.clean.childSelected = {};
       renderCleanView({ animateRemove });
-      setStatus(`扫描完成 · 安全可清 ${fmtBytes(data.totalSafeSize || 0)}`, 'ok');
+      const d = state.clean.diagnostics;
+      const diagParts = [];
+      if (d.scanDurationMs > 0) diagParts.push(`${d.scanDurationMs}ms`);
+      if (d.permissionDeniedCount > 0) diagParts.push(`${d.permissionDeniedCount} 个受限目录已跳过`);
+      if (d.datalessFileCount > 0) diagParts.push(`${d.datalessFileCount} 个云占位符(0B)`);
+      if (d.sharedCloneBytes > 0) diagParts.push(`含 APFS 共享克隆 ${fmtBytes(d.sharedCloneBytes)}`);
+      const diagSuffix = diagParts.length ? ` · ${diagParts.join(' · ')}` : '';
+      const statusEl = $('#status-text');
+      if (statusEl) {
+        statusEl.title = d.permissionDeniedPaths.length
+          ? `权限受限目录样本：\n${d.permissionDeniedPaths.join('\n')}`
+          : '';
+      }
+      setStatus(`扫描完成 · 安全可清 ${fmtBytes(data.totalSafeSize || 0)}${diagSuffix}`, 'ok');
     } catch (err) {
       if (!state.clean.items.length) {
         body.innerHTML = `<div class="pip-loading">扫描失败：${esc(err.message)}</div>`;
@@ -2492,6 +2565,7 @@
       }
       setStatus('扫描失败', 'error');
     } finally {
+      state.clean.scanning = false;
       setListLoading(body, false);
     }
   }
@@ -3307,6 +3381,9 @@
       state.clean.cat = btn.dataset.cleanCat;
       $$('#clean-cats button').forEach((b) => b.classList.toggle('active', b === btn));
       renderCleanView();
+      if (state.clean.cat === 'downloads' && !state.clean.downloadsIncluded) {
+        loadCleanScan({ includeDownloads: true });
+      }
     });
     $('#clean-dl-types').addEventListener('click', (e) => {
       const btn = e.target.closest('button');
@@ -3502,6 +3579,11 @@
   /* ---------------- 视图与左侧菜单联动 ---------------- */
 
   function switchView(view) {
+    const prevView = state.view;
+    if (prevView === 'clean' && view !== 'clean' && state.clean.scanning) {
+      call('cleanCancelScan').catch(() => {});
+      state.clean.scanning = false;
+    }
     state.view = view;
     $$('#view-switch button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
     $('#list-view').hidden = view !== 'list';

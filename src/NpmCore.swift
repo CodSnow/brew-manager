@@ -341,3 +341,114 @@ final class NpmCore {
         return candidates.first { fm.isExecutableFile(atPath: $0) }
     }
 }
+
+// MARK: - 6.14 NpmCore 5 并发 FastAPFSScanner 提速扩展
+
+extension NpmCore {
+
+    /// 5 并发高速扫描 ~/.npm/_npx/<hash> 与 ~/.npm/_cacache（替换原单线程串行 overview()）
+    func overviewFast(token: ScanCancellationToken? = nil) -> NpmCacheOverview {
+        FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+        let fm = FileManager.default
+        let npxRoot = NSHomeDirectory() + "/.npm/_npx"
+        let cacache = NSHomeDirectory() + "/.npm/_cacache"
+
+        let pool = OperationQueue()
+        pool.name = "com.brewmanager.npm.sizepool"
+        pool.maxConcurrentOperationCount = 5
+        pool.qualityOfService = .userInitiated
+
+        let lock = NSLock()
+        var entries: [NpxCacheEntry] = []
+        var npxTotal: Int64 = 0
+        var cacacheSize: Int64 = 0
+        var globalPrefix = NSHomeDirectory() + "/.npm-global"
+
+        // 并发任务 A：扫描 _cacache
+        pool.addOperation {
+            guard token?.isCancelled != true else { return }
+            FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+            let sz = FastAPFSScanner.shared.fastDirectorySize(at: cacache, token: token, useCache: true)
+            lock.lock()
+            cacacheSize = sz
+            lock.unlock()
+        }
+
+        // 并发任务 B：并行扫描全部 _npx/<hash> 条目
+        if let hashes = try? fm.contentsOfDirectory(atPath: npxRoot) {
+            for hash in hashes.sorted() {
+                let dir = (npxRoot as NSString).appendingPathComponent(hash)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { continue }
+
+                pool.addOperation {
+                    guard token?.isCancelled != true else { return }
+                    FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+                    let res = FastAPFSScanner.shared.scanDirectory(
+                        at: dir,
+                        token: token,
+                        maxEntries: 400_000,
+                        maxDepth: 24,
+                        collectTopLevelChildren: false
+                    )
+                    guard !res.wasCancelled else { return }
+                    let (packages, desc) = Self.readNpxManifest(in: dir)
+                    let modified = (try? fm.attributesOfItem(atPath: dir))?[.modificationDate] as? Date
+                    let entry = NpxCacheEntry(
+                        hash: hash,
+                        packages: packages,
+                        size: res.totalAllocatedSize,
+                        modifiedAt: modified?.timeIntervalSince1970,
+                        description: desc
+                    )
+                    lock.lock()
+                    entries.append(entry)
+                    npxTotal += res.totalAllocatedSize
+                    lock.unlock()
+                }
+            }
+        }
+
+        // 并发任务 C：异步解析 npm prefix -g，不阻塞磁盘体积统计
+        pool.addOperation {
+            guard token?.isCancelled != true else { return }
+            let cachePrefix = NSHomeDirectory() + "/.cache/TeleAgent/npm-global"
+            if fm.fileExists(atPath: cachePrefix) {
+                lock.lock(); globalPrefix = cachePrefix; lock.unlock()
+            } else if let npm = ["/opt/homebrew/bin/npm", "/usr/local/bin/npm"].first(where: { fm.isExecutableFile(atPath: $0) }),
+                      let res = try? BrewCore.shared.runTool(npm, ["prefix", "-g"], timeout: 10),
+                      res.succeeded {
+                let val = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty {
+                    lock.lock(); globalPrefix = val; lock.unlock()
+                }
+            }
+        }
+
+        pool.waitUntilAllOperationsAreFinished()
+        entries.sort { $0.size > $1.size }
+
+        let cacacheMod = ((try? fm.attributesOfItem(atPath: cacache))?[.modificationDate] as? Date)?.timeIntervalSince1970
+        let protected = globalPrefix.contains("/TeleAgent/")
+        return NpmCacheOverview(
+            npxEntries: entries,
+            npxTotal: npxTotal,
+            cacacheSize: cacacheSize,
+            cacacheModifiedAt: cacacheMod,
+            globalPrefix: globalPrefix,
+            globalProtected: protected,
+            globalNote: protected ? "TeleAgent 运行时目录，受保护不可清理" : "npm 全局安装目录"
+        )
+    }
+
+    private static func readNpxManifest(in dir: String) -> ([String], String) {
+        let manifest = (dir as NSString).appendingPathComponent("package.json")
+        guard let data = FileManager.default.contents(atPath: manifest),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ([], "无法识别（无 package.json）")
+        }
+        let deps = (raw["dependencies"] as? [String: Any]) ?? [:]
+        let names = Array(deps.keys).sorted()
+        return (names, names.isEmpty ? "（空条目）" : names.joined(separator: ", "))
+    }
+}
