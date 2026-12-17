@@ -11,7 +11,7 @@ final class PipCore {
 
     static let shared = PipCore()
 
-    private let core = BrewCore.shared
+    private let runner = ProcessRunner.shared
     private let fm = FileManager.default
 
     /// 核心三件套：任何环境下都不可从界面卸载
@@ -25,7 +25,7 @@ final class PipCore {
         var environments: [PipEnvironment] = []
 
         // brew Python：来自 Homebrew prefix 下真实的 python3.x 可执行文件
-        let brewBin = (core.prefix as NSString).appendingPathComponent("bin")
+        let brewBin = (BrewCore.shared.prefix as NSString).appendingPathComponent("bin")
         if let entries = try? fm.contentsOfDirectory(atPath: brewBin) {
             let pythons = entries
                 .filter { $0.hasPrefix("python3.") && !$0.hasSuffix("-config") }
@@ -65,7 +65,7 @@ final class PipCore {
             guard !seenConda.contains(base) else { continue }
             seenConda.insert(base)
 
-            guard let result = try? core.runTool(condaBin, ["env", "list"], timeout: 60),
+            guard let result = try? runner.runTool(condaBin, ["env", "list"], timeout: 60),
                   result.succeeded else { continue }
 
             for line in result.stdout.split(separator: "\n") {
@@ -112,13 +112,13 @@ final class PipCore {
         let python = environment.pythonPath
 
         // python 版本
-        let versionOutput = (try? core.runTool(python, ["--version"], timeout: 30))?.combined ?? ""
+        let versionOutput = (try? runner.runTool(python, ["--version"], timeout: 30))?.combined ?? ""
         let pythonVersion = versionOutput
             .replacingOccurrences(of: "Python ", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         // site-packages 路径
-        guard let siteResult = try? core.runTool(
+        guard let siteResult = try? runner.runTool(
             python,
             ["-c", "import site; print(site.getsitepackages()[0])"],
             timeout: 30
@@ -128,7 +128,7 @@ final class PipCore {
         let sitePackages = siteResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // pip 包清单
-        guard let pipList = try? core.runTool(
+        guard let pipList = try? runner.runTool(
             python, ["-m", "pip", "list", "--format=json"], timeout: 120
         ), pipList.succeeded,
               let data = pipList.stdout.data(using: .utf8),
@@ -191,7 +191,7 @@ final class PipCore {
 
     /// 检查可更新包（访问 PyPI，较慢，手动触发）
     func checkOutdated(environment: PipEnvironment) -> [PipOutdatedInfo] {
-        guard let result = try? core.runTool(
+        guard let result = try? runner.runTool(
             environment.pythonPath,
             ["-m", "pip", "list", "--outdated", "--format=json"],
             timeout: 600
@@ -225,7 +225,7 @@ final class PipCore {
         }
         let command = "\(environment.pythonPath) -m pip uninstall -y \(name)"
         onLine("$ " + command)
-        core.streamTool(
+        runner.streamTool(
             environment.pythonPath,
             ["-m", "pip", "uninstall", "-y", name],
             timeout: 600,
@@ -251,7 +251,7 @@ final class PipCore {
         }
         let command = "\(environment.pythonPath) -m pip install -U \(name)"
         onLine("$ " + command)
-        core.streamTool(
+        runner.streamTool(
             environment.pythonPath,
             ["-m", "pip", "install", "-U", name],
             timeout: 1800,

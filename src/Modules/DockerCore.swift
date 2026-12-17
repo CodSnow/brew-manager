@@ -7,7 +7,7 @@ final class DockerCore {
     static let shared = DockerCore()
 
     private let fm = FileManager.default
-    private let core = BrewCore.shared
+    private let runner = ProcessRunner.shared
 
     private init() {}
 
@@ -55,7 +55,7 @@ final class DockerCore {
             )
         }
 
-        let verRes = try? core.runTool(bin, ["info", "--format", "{{.ServerVersion}}"], timeout: 6)
+        let verRes = try? runner.runTool(bin, ["info", "--format", "{{.ServerVersion}}"], timeout: 6)
         guard let verRes, verRes.succeeded else {
             let msg = verRes?.stderr.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Docker Daemon 未启动"
             return DockerOverview(
@@ -76,7 +76,7 @@ final class DockerCore {
         var volumesSize: Int64 = 0, volumesReclaim: Int64 = 0, volumesCount = 0
         var buildSize: Int64 = 0, buildReclaim: Int64 = 0
 
-        if let dfRes = try? core.runTool(bin, ["system", "df", "--format", "json"], timeout: 15), dfRes.succeeded {
+        if let dfRes = try? runner.runTool(bin, ["system", "df", "--format", "json"], timeout: 15), dfRes.succeeded {
             for dict in parseJSONLines(dfRes.stdout) {
                 let type = (dict["Type"] as? String ?? "").lowercased()
                 let totalCount = Int(String(describing: dict["TotalCount"] ?? "0")) ?? 0
@@ -99,7 +99,7 @@ final class DockerCore {
         // 2. 容器列表
         var containers: [DockerContainerInfo] = []
         var usedImages = Set<String>()
-        if let psRes = try? core.runTool(bin, ["ps", "-a", "--size", "--no-trunc", "--format", "json"], timeout: 15), psRes.succeeded {
+        if let psRes = try? runner.runTool(bin, ["ps", "-a", "--size", "--no-trunc", "--format", "json"], timeout: 15), psRes.succeeded {
             for dict in parseJSONLines(psRes.stdout) {
                 let id = dict["ID"] as? String ?? ""
                 let name = dict["Names"] as? String ?? id
@@ -124,7 +124,7 @@ final class DockerCore {
 
         // 3. 镜像列表
         var images: [DockerImageInfo] = []
-        if let imgRes = try? core.runTool(bin, ["images", "--no-trunc", "--format", "json"], timeout: 15), imgRes.succeeded {
+        if let imgRes = try? runner.runTool(bin, ["images", "--no-trunc", "--format", "json"], timeout: 15), imgRes.succeeded {
             for dict in parseJSONLines(imgRes.stdout) {
                 let id = dict["ID"] as? String ?? ""
                 let repo = dict["Repository"] as? String ?? "<none>"
@@ -150,7 +150,7 @@ final class DockerCore {
 
         // 4. 数据卷详情（通过 docker system df -v --format json 获取精确占用与引用计数）
         var volumes: [DockerVolumeInfo] = []
-        if let vdf = try? core.runTool(bin, ["system", "df", "-v", "--format", "json"], timeout: 20),
+        if let vdf = try? runner.runTool(bin, ["system", "df", "-v", "--format", "json"], timeout: 20),
            vdf.succeeded,
            let data = vdf.stdout.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -162,7 +162,7 @@ final class DockerCore {
                 let links = (v["Links"] as? NSNumber)?.intValue ?? 0
                 volumes.append(DockerVolumeInfo(name: name, driver: driver, size: sz, links: links))
             }
-        } else if let vls = try? core.runTool(bin, ["volume", "ls", "--format", "json"], timeout: 10), vls.succeeded {
+        } else if let vls = try? runner.runTool(bin, ["volume", "ls", "--format", "json"], timeout: 10), vls.succeeded {
             for dict in parseJSONLines(vls.stdout) {
                 let name = dict["Name"] as? String ?? ""
                 let driver = dict["Driver"] as? String ?? "local"
@@ -212,7 +212,7 @@ final class DockerCore {
             return
         }
         onLine("$ docker " + args.joined(separator: " "))
-        core.streamTool(bin, args, timeout: 600, environment: ProcessInfo.processInfo.environment, onLine: onLine) { code in
+        runner.streamTool(bin, args, timeout: 600, environment: ProcessInfo.processInfo.environment, onLine: onLine) { code in
             ActionRunner.shared.releaseLock()
             completion(code)
         }

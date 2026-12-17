@@ -2163,6 +2163,101 @@ button {
   border-bottom: none;
 }
 
+.clean-name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.clean-name-line .apps-name {
+  min-width: 0;
+}
+
+.clean-app-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  flex: 0 0 24px;
+  object-fit: contain;
+}
+
+.clean-app-icon-fallback {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  flex: 0 0 24px;
+  display: grid;
+  place-items: center;
+  background: var(--hover);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.clean-disclosure-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.clean-disclosure-btn svg {
+  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.clean-disclosure-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.clean-disclosure-btn.expanded {
+  color: var(--accent, #2563eb);
+}
+
+.clean-disclosure-btn.expanded svg {
+  transform: rotate(90deg);
+}
+
+.clean-disclosure-spacer {
+  width: 20px;
+  flex: 0 0 20px;
+}
+
+.clean-count-pill,
+.clean-subhint-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  font-weight: 500;
+  color: var(--text-2);
+  background: var(--panel-soft);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.clean-subhint-pill {
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.clean-subhint-pill:hover,
+.clean-subhint-pill.active {
+  color: var(--accent, #2563eb);
+  border-color: rgba(59, 130, 246, 0.35);
+  background: rgba(59, 130, 246, 0.08);
+}
+
 .clean-expand-btn {
   width: 22px;
   height: 22px;
@@ -2186,6 +2281,7 @@ button {
 .clean-children {
   background: var(--panel-soft);
   border-top: 1px dashed var(--border);
+  box-shadow: inset 2px 0 0 rgba(59, 130, 246, 0.25);
   padding: 2px 0;
 }
 
@@ -2195,7 +2291,7 @@ button {
   align-items: center;
   gap: 8px;
   min-height: 34px;
-  padding: 4px 16px 4px 32px;
+  padding: 4px 16px 4px 44px;
   font-size: 11.5px;
   border-top: 1px solid var(--border);
   cursor: pointer;
@@ -2228,6 +2324,7 @@ button {
 .clean-app-items {
   background: var(--panel-soft);
   border-top: 1px dashed var(--border);
+  box-shadow: inset 2px 0 0 rgba(59, 130, 246, 0.18);
 }
 
 .clean-app-items .clean-row-wrap {
@@ -2258,6 +2355,57 @@ button {
 
 .clean-app-clean-btn:hover {
   background: rgba(239, 68, 68, 0.16);
+}
+
+.clean-git-folders {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-soft);
+}
+
+.clean-git-chip-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.clean-git-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
+
+.clean-git-chip.custom {
+  border-color: rgba(59, 130, 246, 0.35);
+  color: var(--accent, #2563eb);
+}
+
+.clean-git-chip-rm {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.git-range-select {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
 }
 
 .clean-mode-row {

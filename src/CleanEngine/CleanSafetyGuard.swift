@@ -65,7 +65,7 @@ final class CleanSafetyGuard {
     static let shared = CleanSafetyGuard()
 
     private let fm = FileManager.default
-    private let core = BrewCore.shared
+    private let runner = ProcessRunner.shared
 
     private init() {}
 
@@ -129,6 +129,23 @@ final class CleanSafetyGuard {
         "huggingface", "ollama", "shipit", "squirrel", "homebrew", "cocoapods",
         "carthage", "cypress", "puppeteer", "electron-builder"
     ]
+
+    /// JetBrains IDE 允许清理的缓存子目录白名单（严格排除 LocalHistory、projects、fileHistory、.pid/.home/.appinfo 等非缓存数据）
+    static let jetbrainsSafeCacheSubdirs: [(subdir: String, label: String, detail: String, tier: Int)] = [
+        ("caches", "通用文件缓存", "JetBrains IDE 可再生通用文件与字节码缓存", 1),
+        ("jcef_cache", "内置浏览器缓存", "JetBrains 内置 JCEF 浏览器网页与资源缓存", 1),
+        ("tmp", "临时缓存文件", "JetBrains IDE 临时文件", 1),
+        ("icon-cache", "图标缓存", "JetBrains IDE 界面与文件类型图标缓存", 1),
+        ("splash", "启动闪屏缓存", "JetBrains IDE 启动画面缓存", 1),
+        ("index", "代码索引缓存", "⚠ 清理后下次打开项目需重新建立索引（耗时较长）", 2),
+        ("vcs-log", "VCS 提交日志索引", "⚠ 清理后需重新构建 Git/VCS 提交历史索引", 2),
+        ("python_stubs", "Python 扩展存根缓存", "⚠ 清理后需重新生成 Python 二进制模块补全存根", 2),
+        ("python_packages", "Python 包元数据缓存", "Python 解释器包元数据缓存，清理后将重新扫描", 2),
+        ("full-line", "本地补全模型缓存", "Full Line 本地代码补全模型与状态缓存", 2),
+        ("global-model-cache", "AI 补全模型缓存", "JetBrains 本地模型缓存", 2)
+    ]
+
+    private static let jetbrainsSafeCacheSubdirSet: Set<String> = Set(jetbrainsSafeCacheSubdirs.map { $0.subdir })
 
     /// 知名主流非 Safari 浏览器纯 HTTP 磁盘缓存规格（仅限 Tier 0 候选，需通过全部闸门）
     static let tier0BrowserSpecs: [(id: String, appId: String, appName: String, name: String, relPath: String)] = [
@@ -244,7 +261,7 @@ final class CleanSafetyGuard {
         guard let matchedRoot = allowedRoots.first(where: { root in
             effectiveReal != root && effectiveReal.hasPrefix(root + "/")
         }) else {
-            return false
+            return isSafeDeepSpecializedPath(effectiveReal, homeReal: homeReal)
         }
 
         let rel = String(effectiveReal.dropFirst(matchedRoot.count + 1))
@@ -283,7 +300,13 @@ final class CleanSafetyGuard {
                 let matchesSub = allowedSubdirs.contains { sub in
                     tail == sub || tail.hasPrefix(sub + "/")
                 }
-                guard matchesSub else { return false }
+                guard matchesSub || isSafeDeepSpecializedPath(effectiveReal, homeReal: homeReal) else { return false }
+            }
+
+            if matchedRoot == "\(homeReal)/Library/Caches" && topSegment.lowercased() == "jetbrains" {
+                guard comps.count >= 3, Self.jetbrainsSafeCacheSubdirSet.contains(comps[2]) else {
+                    return false
+                }
             }
 
             if matchedRoot == "\(homeReal)/Library/Saved Application State" {
@@ -432,7 +455,7 @@ final class CleanSafetyGuard {
 
     func collectMountedDiskImagePaths() -> Set<String> {
         var mounted = Set<String>()
-        guard let res = try? core.runTool("/usr/bin/hdiutil", ["info", "-plist"], timeout: 5),
+        guard let res = try? runner.runTool("/usr/bin/hdiutil", ["info", "-plist"], timeout: 5),
               res.succeeded,
               let data = res.stdout.data(using: .utf8),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -451,7 +474,7 @@ final class CleanSafetyGuard {
     }
 
     func isSpotlightHealthy() -> Bool {
-        guard let res = try? core.runTool("/usr/bin/mdfind", ["kMDItemCFBundleIdentifier == 'com.apple.finder'"], timeout: 4),
+        guard let res = try? runner.runTool("/usr/bin/mdfind", ["kMDItemCFBundleIdentifier == 'com.apple.finder'"], timeout: 4),
               res.succeeded else {
             return false
         }
@@ -577,6 +600,40 @@ final class CleanSafetyGuard {
             }
         }
 
+        // 采集 LaunchAgents / LaunchDaemons 与 Brew Caskroom 标识，防止后台代理或 Cask 工具缓存被误判为 Tier 0 孤儿
+        let launchDirs = [
+            "\(home)/Library/LaunchAgents",
+            "/Library/LaunchAgents",
+            "/Library/LaunchDaemons"
+        ]
+        for ldir in launchDirs {
+            if let files = try? fm.contentsOfDirectory(atPath: ldir) {
+                for f in files where f.hasSuffix(".plist") {
+                    let base = String(f.dropLast(6)).lowercased()
+                    if !base.isEmpty { allBids.insert(base) }
+                    let ppath = (ldir as NSString).appendingPathComponent(f)
+                    if let pdata = fm.contents(atPath: ppath),
+                       let pdict = try? PropertyListSerialization.propertyList(from: pdata, options: [], format: nil) as? [String: Any] {
+                        if let label = (pdict["Label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                            allBids.insert(label.lowercased())
+                        }
+                        if let prog = pdict["Program"] as? String, !prog.isEmpty {
+                            allBids.insert((prog as NSString).lastPathComponent.lowercased())
+                        } else if let args = pdict["ProgramArguments"] as? [String], let first = args.first, !first.isEmpty {
+                            allBids.insert((first as NSString).lastPathComponent.lowercased())
+                        }
+                    }
+                }
+            }
+        }
+        for caskRoot in ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"] {
+            if let casks = try? fm.contentsOfDirectory(atPath: caskRoot) {
+                for c in casks where !c.hasPrefix(".") {
+                    allBids.insert(c.lowercased())
+                }
+            }
+        }
+
         return InstalledAppIndex(
             byBundleId: byBundleId,
             byNormName: byNormName,
@@ -612,6 +669,36 @@ final class CleanSafetyGuard {
             ? String(trimmed.dropLast(".savedState".count))
             : trimmed
         return (lower, fallbackName, nil, false)
+    }
+
+    /// 将 ~/Library/Caches/JetBrains/<IDE+Version>（如 PyCharm2024.1）解析为对应 IDE 应用身份
+    func resolveJetBrainsIDEIdentity(dirName: String, installed: InstalledAppIndex) -> (appId: String, appName: String, bundlePath: String?, matchedInstalled: Bool) {
+        let base = dirName.replacingOccurrences(of: #"[0-9]+(\.[0-9]+)*$"#, with: "", options: .regularExpression)
+        let productMap: [String: String] = [
+            "pycharm": "PyCharm",
+            "pycharmce": "PyCharm CE",
+            "intellijidea": "IntelliJ IDEA",
+            "ideac": "IntelliJ IDEA CE",
+            "webstorm": "WebStorm",
+            "goland": "GoLand",
+            "clion": "CLion",
+            "datagrip": "DataGrip",
+            "phpstorm": "PhpStorm",
+            "rider": "Rider",
+            "rubymine": "RubyMine",
+            "rustrover": "RustRover",
+            "dataspell": "DataSpell",
+            "aqua": "Aqua",
+            "androidstudio": "Android Studio",
+            "fleet": "Fleet",
+            "toolbox": "JetBrains Toolbox"
+        ]
+        let lookupKey = productMap[base.lowercased()] ?? (base.isEmpty ? dirName : base)
+        let resolved = resolveAppIdentity(for: lookupKey, installed: installed)
+        if resolved.matchedInstalled {
+            return resolved
+        }
+        return ("com.jetbrains.\(base.lowercased())", lookupKey, nil, false)
     }
 
     func isAppOrToolRunning(

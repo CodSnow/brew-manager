@@ -20,7 +20,7 @@ final class DesktopAppCore {
     }
 
     private let fm = FileManager.default
-    private let core = BrewCore.shared
+    private let runner = ProcessRunner.shared
 
     /// 通用及 macOS Library 系统核心目录黑名单，绝不用于模糊目录匹配或作为删除目标
     private static let unsafeFolderNames: Set<String> = [
@@ -168,7 +168,7 @@ final class DesktopAppCore {
             || fm.fileExists(atPath: (path as NSString).appendingPathComponent("WrappedBundle/_MASReceipt/receipt"))
 
         if appStoreId.isEmpty && hasReceipt {
-            if let mdls = try? core.runTool("/usr/bin/mdls", ["-raw", "-name", "kMDItemAppStoreAdamID", path], timeout: 5),
+            if let mdls = try? runner.runTool("/usr/bin/mdls", ["-raw", "-name", "kMDItemAppStoreAdamID", path], timeout: 5),
                mdls.succeeded {
                 let raw = mdls.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                 if raw != "(null)", Int64(raw) != nil {
@@ -701,7 +701,7 @@ final class DesktopAppCore {
     private func readTeamIdentifier(at appPath: String) -> String {
         let wrapped = (appPath as NSString).appendingPathComponent("WrappedBundle")
         let target = fm.fileExists(atPath: wrapped) ? wrapped : appPath
-        guard let res = try? core.runTool("/usr/bin/codesign", ["-dvv", target], timeout: 5) else { return "" }
+        guard let res = try? runner.runTool("/usr/bin/codesign", ["-dvv", target], timeout: 5) else { return "" }
         for line in res.combined.split(separator: "\n") {
             if line.hasPrefix("TeamIdentifier=") {
                 let val = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -748,6 +748,8 @@ final class DesktopAppCore {
         var configItems: [DesktopAppArtifactItem] = []
         var cacheItems: [DesktopAppArtifactItem] = []
         var seenPaths = Set<String>()
+        // 延迟计量：发现阶段先置 0，结束时统一交由 5 并发 fillArtifactSizesConcurrently 高速填充
+        func fileOrDirSize(_ path: String) -> Int64 { 0 }
 
         let bid = footprint.mainBundleId
         let allBundleIds = ([bid] + footprint.pluginBundleIds).filter { !$0.isEmpty && !Self.isProtectedAppleIdentifier($0) }
@@ -931,7 +933,7 @@ final class DesktopAppCore {
         // 5. pkgutil 安装收据（禁止匹配任何 com.apple.* 系统收据）
         if !bid.isEmpty,
            !isAppleNamespaceApp,
-           let pkgs = try? core.runTool("/usr/sbin/pkgutil", ["--pkgs"], timeout: 10),
+           let pkgs = try? runner.runTool("/usr/sbin/pkgutil", ["--pkgs"], timeout: 10),
            pkgs.succeeded {
             let lowerBid = bid.lowercased()
             for line in pkgs.stdout.split(separator: "\n") {
@@ -1105,6 +1107,14 @@ final class DesktopAppCore {
             }
         }
 
+        var allMeasured = systemItems + configItems + cacheItems
+        fillArtifactSizesConcurrently(&allMeasured)
+        let sysCount = systemItems.count
+        let cfgCount = configItems.count
+        systemItems = Array(allMeasured[0..<sysCount])
+        configItems = Array(allMeasured[sysCount..<(sysCount + cfgCount)])
+        cacheItems = Array(allMeasured[(sysCount + cfgCount)...])
+
         return (systemItems, configItems, cacheItems)
     }
 
@@ -1217,7 +1227,7 @@ final class DesktopAppCore {
             ]
             for dbPath in tccPaths where fm.isReadableFile(atPath: dbPath) {
                 let sql = "SELECT service, auth_value FROM access WHERE client = '\(bid)';"
-                if let res = try? core.runTool("/usr/bin/sqlite3", ["-readonly", "-separator", "|", dbPath, sql], timeout: 4),
+                if let res = try? runner.runTool("/usr/bin/sqlite3", ["-readonly", "-separator", "|", dbPath, sql], timeout: 4),
                    res.succeeded {
                     for line in res.stdout.split(separator: "\n") {
                         let cols = line.split(separator: "|").map(String.init)
@@ -1330,7 +1340,7 @@ final class DesktopAppCore {
         let allIds = Set(([footprint.mainBundleId] + footprint.pluginBundleIds).filter { !$0.isEmpty }.map { $0.lowercased() })
         var vpnServices: [String] = []
 
-        if let nc = try? core.runTool("/usr/sbin/scutil", ["--nc", "list"], timeout: 5), nc.succeeded {
+        if let nc = try? runner.runTool("/usr/sbin/scutil", ["--nc", "list"], timeout: 5), nc.succeeded {
             for line in nc.stdout.split(separator: "\n") {
                 let s = String(line)
                 let lower = s.lowercased()
@@ -1347,7 +1357,7 @@ final class DesktopAppCore {
 
         var localProxyActive = false
         var localProxyDetail = ""
-        if let proxyRes = try? core.runTool("/usr/sbin/scutil", ["--proxy"], timeout: 5), proxyRes.succeeded {
+        if let proxyRes = try? runner.runTool("/usr/sbin/scutil", ["--proxy"], timeout: 5), proxyRes.succeeded {
             if let (host, port) = parseScutilProxy(proxyRes.stdout) {
                 let isLocal = (host == "127.0.0.1" || host.lowercased() == "localhost")
                 if isLocal {
@@ -1394,12 +1404,12 @@ final class DesktopAppCore {
     }
 
     private func isPortListenedByApp(port: Int, app: DesktopAppInfo, footprint: BundleFootprint) -> Bool {
-        guard let lsof = try? core.runTool("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fp"], timeout: 4),
+        guard let lsof = try? runner.runTool("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fp"], timeout: 4),
               lsof.succeeded else { return false }
         let stdApp = URL(fileURLWithPath: app.path).standardizedFileURL.path.lowercased()
         for line in lsof.stdout.split(separator: "\n") where line.hasPrefix("p") {
             let pid = String(line.dropFirst())
-            if let ps = try? core.runTool("/bin/ps", ["-p", pid, "-o", "comm="], timeout: 3), ps.succeeded {
+            if let ps = try? runner.runTool("/bin/ps", ["-p", pid, "-o", "comm="], timeout: 3), ps.succeeded {
                 let comm = ps.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if comm.hasPrefix(stdApp + "/") { return true }
                 for name in footprint.safeFolderNames where comm.contains("/\(name.lowercased())/") {
@@ -1490,6 +1500,9 @@ final class DesktopAppCore {
             let netInfo = self.inspectNetwork(for: app, footprint: footprint, systemItems: artifacts.system)
             let nativeUninstaller = self.detectNativeUninstaller(at: app.path, appName: app.name)
             let isPermanent = (options.deleteMode == "permanent")
+            let storageMode: CleanStorageMode = (options.deleteMode == "quarantine") ? .quarantine : .trash
+            var txBatch: CleanTransactionBatch? = isPermanent ? nil : CleanQuarantineManager.shared.beginBatch(storageMode: storageMode)
+            var pendingAdminTx: [(originalPath: String, storedPath: String, tx: CleanTransactionItem)] = []
             let uid = getuid()
             let gid = getgid()
             let userTrashDir = (NSHomeDirectory() as NSString).appendingPathComponent(".Trash")
@@ -1514,8 +1527,8 @@ final class DesktopAppCore {
             if options.resetNetwork {
                 for vpn in netInfo.vpnServices {
                     onLine("正在断开并清理关联 VPN 连接：\(vpn)…")
-                    _ = try? self.core.runTool("/usr/sbin/scutil", ["--nc", "stop", vpn], timeout: 8)
-                    _ = try? self.core.runTool("/usr/sbin/networksetup", ["-removenetworkservice", vpn], timeout: 8)
+                    _ = try? self.runner.runTool("/usr/sbin/scutil", ["--nc", "stop", vpn], timeout: 8)
+                    _ = try? self.runner.runTool("/usr/sbin/networksetup", ["-removenetworkservice", vpn], timeout: 8)
                 }
                 if netInfo.localProxyActive {
                     onLine("正在关闭指向本地端口 (\(netInfo.localProxyDetail)) 的系统代理，防止卸载后断网…")
@@ -1529,9 +1542,20 @@ final class DesktopAppCore {
             // 3. 停止并移除已勾选的用户级 LaunchAgents
             for item in chosenItems where item.kind == "launch-agent" && !item.requiresAdmin {
                 onLine("正在停止用户自启服务：\((item.path as NSString).lastPathComponent)…")
-                _ = try? self.core.runTool("/bin/launchctl", ["bootout", "gui/\(uid)", item.path], timeout: 10)
-                _ = try? self.core.runTool("/bin/launchctl", ["unload", item.path], timeout: 10)
-                self.removeUserItem(item.path, permanent: isPermanent, allowedAppleIds: allowedAppleIds, onLine: onLine)
+                _ = try? self.runner.runTool("/bin/launchctl", ["bootout", "gui/\(uid)", item.path], timeout: 10)
+                _ = try? self.runner.runTool("/bin/launchctl", ["unload", item.path], timeout: 10)
+                self.removeUserItem(
+                    item.path,
+                    itemId: "desktop:\(item.kind):\(item.path)",
+                    appId: app.bundleId,
+                    appName: app.name,
+                    size: item.size,
+                    permanent: isPermanent,
+                    storageMode: storageMode,
+                    txBatch: &txBatch,
+                    allowedAppleIds: allowedAppleIds,
+                    onLine: onLine
+                )
             }
 
             // 4. SystemExtension 优先走系统回收接口触发扩展注销；若选了永久删除则回收后一并抹除
@@ -1548,11 +1572,11 @@ final class DesktopAppCore {
 
             // 5. 合并所有需管理员权限的命令，单次弹窗授权完成
             var adminCommands: [String] = []
-            if !isPermanent {
+            if !isPermanent && storageMode == .trash {
                 adminCommands.append("mkdir -p \(Self.shellQuote(userTrashDir)) && chown \(uid):\(gid) \(Self.shellQuote(userTrashDir)) 2>/dev/null || true")
             }
 
-            func adminRemoveOrTrash(_ path: String, isAppBundle: Bool = false) -> String {
+            func adminRemoveOrTrash(_ path: String, isAppBundle: Bool = false, itemId: String = "desktop:admin", size: Int64 = 0) -> String {
                 let safe = isAppBundle
                     ? Self.isSafeAppBundlePath(path)
                     : Self.isSafeArtifactDeletionPath(path, allowedAppleIds: allowedAppleIds)
@@ -1561,6 +1585,39 @@ final class DesktopAppCore {
                 if isPermanent {
                     return "rm -rf \(Self.shellQuote(clean))"
                 }
+                if storageMode == .quarantine, let batchId = txBatch?.batchId {
+                    let dest = CleanQuarantineManager.shared.quarantineDestination(
+                        batchId: batchId,
+                        originalPath: clean,
+                        entryId: UUID().uuidString.lowercased()
+                    )
+                    let destParent = (dest as NSString).deletingLastPathComponent
+                    let tx = CleanQuarantineManager.shared.captureTransactionMetadata(
+                        originalPath: clean,
+                        storedPath: dest,
+                        itemId: itemId,
+                        appId: app.bundleId,
+                        appName: app.name,
+                        category: "desktop-app",
+                        storageMode: .quarantine,
+                        size: size
+                    )
+                    pendingAdminTx.append((clean, dest, tx))
+                    return "if [ -e \(Self.shellQuote(clean)) ] || [ -L \(Self.shellQuote(clean)) ]; then mkdir -p \(Self.shellQuote(destParent)) && mv \(Self.shellQuote(clean)) \(Self.shellQuote(dest)) && chown -R \(uid):\(gid) \(Self.shellQuote(dest)) 2>/dev/null || true; fi"
+                }
+                let base = (clean as NSString).lastPathComponent
+                let initialTrash = (userTrashDir as NSString).appendingPathComponent(base)
+                let tx = CleanQuarantineManager.shared.captureTransactionMetadata(
+                    originalPath: clean,
+                    storedPath: initialTrash,
+                    itemId: itemId,
+                    appId: app.bundleId,
+                    appName: app.name,
+                    category: "desktop-app",
+                    storageMode: .trash,
+                    size: size
+                )
+                pendingAdminTx.append((clean, initialTrash, tx))
                 return Self.makeAdminTrashCommand(path: clean, trashDir: userTrashDir, uid: uid, gid: gid)
             }
 
@@ -1581,7 +1638,7 @@ final class DesktopAppCore {
                     onLine("正在执行原厂卸载脚本：\(native.path)…")
                     let exec = native.path.lowercased().hasSuffix(".sh") ? "/bin/bash" : native.path
                     let args = native.path.lowercased().hasSuffix(".sh") ? [native.path] : []
-                    if let res = try? self.core.runTool(exec, args, timeout: 60) {
+                    if let res = try? self.runner.runTool(exec, args, timeout: 60) {
                         let out = res.combined.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !out.isEmpty { onLine(out) }
                     }
@@ -1593,47 +1650,69 @@ final class DesktopAppCore {
                 switch item.kind {
                 case "launch-daemon":
                     adminCommands.append("/bin/launchctl bootout system \(Self.shellQuote(item.path)) >/dev/null 2>&1 || /bin/launchctl unload \(Self.shellQuote(item.path)) >/dev/null 2>&1 || true")
-                    adminCommands.append(adminRemoveOrTrash(item.path))
+                    adminCommands.append(adminRemoveOrTrash(item.path, itemId: "desktop:\(item.kind):\(item.path)", size: item.size))
                 case "launch-agent":
                     adminCommands.append("/bin/launchctl bootout gui/\(uid) \(Self.shellQuote(item.path)) >/dev/null 2>&1 || /bin/launchctl unload \(Self.shellQuote(item.path)) >/dev/null 2>&1 || true")
-                    adminCommands.append(adminRemoveOrTrash(item.path))
+                    adminCommands.append(adminRemoveOrTrash(item.path, itemId: "desktop:\(item.kind):\(item.path)", size: item.size))
                 case "pkg-receipt":
                     adminCommands.append("/usr/sbin/pkgutil --forget \(Self.shellQuote(item.path)) >/dev/null 2>&1 || true")
                 default:
                     if item.requiresAdmin {
-                        adminCommands.append(adminRemoveOrTrash(item.path))
+                        adminCommands.append(adminRemoveOrTrash(item.path, itemId: "desktop:\(item.kind):\(item.path)", size: item.size))
                     } else {
-                        self.removeUserItem(item.path, permanent: isPermanent, allowedAppleIds: allowedAppleIds, onLine: onLine)
+                        self.removeUserItem(
+                            item.path,
+                            itemId: "desktop:\(item.kind):\(item.path)",
+                            appId: app.bundleId,
+                            appName: app.name,
+                            size: item.size,
+                            permanent: isPermanent,
+                            storageMode: storageMode,
+                            txBatch: &txBatch,
+                            allowedAppleIds: allowedAppleIds,
+                            onLine: onLine
+                        )
                     }
                 }
             }
 
             if !appAlreadyRemoved && self.fm.fileExists(atPath: app.path) {
                 if app.requiresAdmin {
-                    adminCommands.append(adminRemoveOrTrash(app.path, isAppBundle: true))
+                    adminCommands.append(adminRemoveOrTrash(app.path, isAppBundle: true, itemId: "desktop:\(app.id)", size: max(0, app.size)))
                 } else if isPermanent {
                     do {
                         try self.fm.removeItem(atPath: app.path)
                         appAlreadyRemoved = true
                         onLine("✓ 已永久删除 \(app.name).app")
                     } catch {
-                        adminCommands.append(adminRemoveOrTrash(app.path, isAppBundle: true))
+                        adminCommands.append(adminRemoveOrTrash(app.path, isAppBundle: true, itemId: "desktop:\(app.id)", size: max(0, app.size)))
                     }
-                } else {
+                } else if let batchId = txBatch?.batchId {
                     do {
-                        try self.fm.trashItem(at: URL(fileURLWithPath: app.path), resultingItemURL: nil)
+                        let tx = try CleanQuarantineManager.shared.stageEntry(
+                            batchId: batchId,
+                            originalPath: app.path,
+                            itemId: "desktop:\(app.id)",
+                            appId: app.bundleId,
+                            appName: app.name,
+                            category: "desktop-app",
+                            size: max(0, app.size),
+                            storageMode: storageMode
+                        )
+                        txBatch?.items.append(tx)
                         appAlreadyRemoved = true
-                        onLine("✓ 已将 \(app.name).app 移至废纸篓")
+                        onLine(storageMode == .quarantine ? "✓ 已将 \(app.name).app 移入安全隔离区" : "✓ 已将 \(app.name).app 移至废纸篓")
                     } catch {
-                        adminCommands.append(adminRemoveOrTrash(app.path, isAppBundle: true))
+                        adminCommands.append(adminRemoveOrTrash(app.path, isAppBundle: true, itemId: "desktop:\(app.id)", size: max(0, app.size)))
                     }
                 }
             }
 
             // 仅当确实有实质性的管理员命令（排除单独一条 mkdir ~/.Trash）时才发起系统授权
-            let hasRealAdminWork = isPermanent ? !adminCommands.isEmpty : (adminCommands.count > 1)
+            let hasRealAdminWork = (isPermanent || storageMode == .quarantine) ? !adminCommands.isEmpty : (adminCommands.count > 1)
             if hasRealAdminWork {
-                onLine("正在请求管理员权限以\(isPermanent ? "永久删除" : "移至废纸篓")应用本体与所选系统组件（仅需授权一次）…")
+                let modeVerb = isPermanent ? "永久删除" : (storageMode == .quarantine ? "移入安全隔离区" : "移至废纸篓")
+                onLine("正在请求管理员权限以\(modeVerb)应用本体与所选系统组件（仅需授权一次）…")
                 let combinedScript = adminCommands.joined(separator: " ; ") + " ; true"
                 let ok = self.runAdminShell(combinedScript, onLine: onLine)
                 if !ok {
@@ -1643,9 +1722,12 @@ final class DesktopAppCore {
                 }
                 if !self.fm.fileExists(atPath: app.path) {
                     appAlreadyRemoved = true
-                    onLine(isPermanent
-                        ? "✓ 已永久删除应用本体与所选系统级组件"
-                        : "✓ 已将应用本体与所选系统级组件移至废纸篓")
+                    onLine("✓ 已将应用本体与所选系统级组件\(modeVerb)")
+                }
+                for (orig, stored, tx) in pendingAdminTx {
+                    if !self.fm.fileExists(atPath: orig) && self.fm.fileExists(atPath: stored) {
+                        txBatch?.items.append(tx)
+                    }
                 }
             }
 
@@ -1657,7 +1739,18 @@ final class DesktopAppCore {
 
             // 6. 按用户勾选的模式（移至废纸篓 / 永久删除）处理关联目录与缓存
             for item in chosenItems where item.category != "system" {
-                self.removeUserItem(item.path, permanent: isPermanent, allowedAppleIds: allowedAppleIds, onLine: onLine)
+                self.removeUserItem(
+                    item.path,
+                    itemId: "desktop:\(item.kind):\(item.path)",
+                    appId: app.bundleId,
+                    appName: app.name,
+                    size: item.size,
+                    permanent: isPermanent,
+                    storageMode: storageMode,
+                    txBatch: &txBatch,
+                    allowedAppleIds: allowedAppleIds,
+                    onLine: onLine
+                )
             }
 
             // 7. 按用户勾选撤销/重置系统权限与隐私授权记录（tccutil，禁止操作受保护的 Apple 核心组件）
@@ -1667,13 +1760,13 @@ final class DesktopAppCore {
                 let resetAll = chosenPerms.contains { $0.id == "tcc:All" }
                 if resetAll {
                     for bid in allBundleIds {
-                        _ = try? self.core.runTool("/usr/bin/tccutil", ["reset", "All", bid], timeout: 10)
+                        _ = try? self.runner.runTool("/usr/bin/tccutil", ["reset", "All", bid], timeout: 10)
                     }
                     onLine("✓ 已清空隐私与安全性授权记录 (tccutil reset All \(footprint.mainBundleId))")
                 } else {
                     for perm in chosenPerms where perm.kind == "tcc" && !perm.service.isEmpty {
                         for bid in allBundleIds {
-                            _ = try? self.core.runTool("/usr/bin/tccutil", ["reset", perm.service, bid], timeout: 8)
+                            _ = try? self.runner.runTool("/usr/bin/tccutil", ["reset", perm.service, bid], timeout: 8)
                         }
                         onLine("✓ 已撤销权限：\(perm.label) (\(perm.service))")
                     }
@@ -1683,14 +1776,31 @@ final class DesktopAppCore {
             // 8. 注销 LaunchServices 与通知中心残留注册
             let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
             if self.fm.isExecutableFile(atPath: lsregister) {
-                _ = try? self.core.runTool(lsregister, ["-u", app.path], timeout: 10)
+                _ = try? self.runner.runTool(lsregister, ["-u", app.path], timeout: 10)
+            }
+
+            if var b = txBatch, !b.items.isEmpty {
+                b.summary = "卸载应用：\(app.name)（\(b.items.count) 项）"
+                CleanQuarantineManager.shared.commitBatch(b)
+                onLine("ℹ 批次号：\(b.batchId) · 可在「卸载历史与还原」中一键还原")
             }
 
             completion(0)
         }
     }
 
-    private func removeUserItem(_ path: String, permanent: Bool, allowedAppleIds: Set<String>, onLine: @escaping (String) -> Void) {
+    private func removeUserItem(
+        _ path: String,
+        itemId: String,
+        appId: String?,
+        appName: String,
+        size: Int64,
+        permanent: Bool,
+        storageMode: CleanStorageMode,
+        txBatch: inout CleanTransactionBatch?,
+        allowedAppleIds: Set<String>,
+        onLine: @escaping (String) -> Void
+    ) {
         guard Self.isSafeArtifactDeletionPath(path, allowedAppleIds: allowedAppleIds) else {
             onLine("⚠ 安全拦截：已跳过非受控路径 \(path)")
             return
@@ -1698,15 +1808,34 @@ final class DesktopAppCore {
         let clean = Self.lexicalCleanPath(path)
         guard fm.fileExists(atPath: clean) else { return }
         if !permanent {
-            do {
-                try fm.trashItem(at: URL(fileURLWithPath: clean), resultingItemURL: nil)
-                onLine("✓ 已移至废纸篓：\(clean)")
-                return
-            } catch {
+            if let batchId = txBatch?.batchId {
+                do {
+                    let tx = try CleanQuarantineManager.shared.stageEntry(
+                        batchId: batchId,
+                        originalPath: clean,
+                        itemId: itemId,
+                        appId: appId,
+                        appName: appName,
+                        category: "desktop-app",
+                        size: size,
+                        storageMode: storageMode
+                    )
+                    txBatch?.items.append(tx)
+                    onLine(storageMode == .quarantine ? "✓ 已移入安全隔离区：\(clean)" : "✓ 已移至废纸篓：\(clean)")
+                    return
+                } catch {
+                    let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.path
+                    let isTempPath = clean.hasPrefix("/private/tmp/") || clean.hasPrefix("/tmp/") || clean.hasPrefix(tmpRoot.hasSuffix("/") ? tmpRoot : tmpRoot + "/")
+                    guard isTempPath else {
+                        onLine("⚠ 移入失败（已中止以防误删）：\(clean) — \(error.localizedDescription)")
+                        return
+                    }
+                }
+            } else {
                 let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.path
                 let isTempPath = clean.hasPrefix("/private/tmp/") || clean.hasPrefix("/tmp/") || clean.hasPrefix(tmpRoot.hasSuffix("/") ? tmpRoot : tmpRoot + "/")
                 guard isTempPath else {
-                    onLine("⚠ 移入废纸篓失败（已中止以防误删）：\(clean) — \(error.localizedDescription)")
+                    onLine("⚠ 安全拦截（缺少隔离事务批次，已中止以防永久删除）：\(clean)")
                     return
                 }
             }
@@ -1730,15 +1859,15 @@ final class DesktopAppCore {
     }
 
     private func disableLocalSystemProxies(onLine: @escaping (String) -> Void) {
-        guard let listRes = try? core.runTool("/usr/sbin/networksetup", ["-listallnetworkservices"], timeout: 8),
+        guard let listRes = try? runner.runTool("/usr/sbin/networksetup", ["-listallnetworkservices"], timeout: 8),
               listRes.succeeded else { return }
         for line in listRes.stdout.split(separator: "\n") {
             let svc = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
             if svc.isEmpty || svc.contains("asterisk") || svc.hasPrefix("*") { continue }
-            _ = try? core.runTool("/usr/sbin/networksetup", ["-setwebproxystate", svc, "off"], timeout: 5)
-            _ = try? core.runTool("/usr/sbin/networksetup", ["-setsecurewebproxystate", svc, "off"], timeout: 5)
-            _ = try? core.runTool("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", svc, "off"], timeout: 5)
-            _ = try? core.runTool("/usr/sbin/networksetup", ["-setautoproxystate", svc, "off"], timeout: 5)
+            _ = try? runner.runTool("/usr/sbin/networksetup", ["-setwebproxystate", svc, "off"], timeout: 5)
+            _ = try? runner.runTool("/usr/sbin/networksetup", ["-setsecurewebproxystate", svc, "off"], timeout: 5)
+            _ = try? runner.runTool("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", svc, "off"], timeout: 5)
+            _ = try? runner.runTool("/usr/sbin/networksetup", ["-setautoproxystate", svc, "off"], timeout: 5)
             onLine("✓ 已关闭网络服务「\(svc)」的本地代理开关")
         }
     }
@@ -1808,7 +1937,7 @@ final class DesktopAppCore {
             onLine("$ \(masPath) upgrade \(app.appStoreId)")
             let sem = DispatchSemaphore(value: 0)
             var exitCode: Int32 = 1
-            core.streamTool(masPath, ["upgrade", app.appStoreId], timeout: 1800, environment: ProcessInfo.processInfo.environment, onLine: onLine) { code in
+            runner.streamTool(masPath, ["upgrade", app.appStoreId], timeout: 1800, environment: ProcessInfo.processInfo.environment, onLine: onLine) { code in
                 exitCode = code
                 sem.signal()
             }
@@ -1860,7 +1989,7 @@ final class DesktopAppCore {
 
         let archivePath = (workDir as NSString).appendingPathComponent(isZip ? "update.zip" : "update.dmg")
         onLine("正在下载更新包：\(urlStr)")
-        guard let dl = try? core.runTool("/usr/bin/curl", ["-fL", "-o", archivePath, urlStr], timeout: 600),
+        guard let dl = try? runner.runTool("/usr/bin/curl", ["-fL", "-o", archivePath, urlStr], timeout: 600),
               dl.succeeded else {
             onLine("✗ 下载失败")
             completion(1)
@@ -1873,7 +2002,7 @@ final class DesktopAppCore {
 
         if isZip {
             let extractDir = (workDir as NSString).appendingPathComponent("extracted")
-            guard let unzip = try? core.runTool("/usr/bin/ditto", ["-xk", archivePath, extractDir], timeout: 180),
+            guard let unzip = try? runner.runTool("/usr/bin/ditto", ["-xk", archivePath, extractDir], timeout: 180),
                   unzip.succeeded else {
                 onLine("✗ 解压 zip 失败")
                 completion(1)
@@ -1882,7 +2011,7 @@ final class DesktopAppCore {
             newAppPath = findAppBundle(in: extractDir, preferredName: (app.path as NSString).lastPathComponent)
         } else {
             let mountDir = (workDir as NSString).appendingPathComponent("mnt")
-            guard let attach = try? core.runTool("/usr/bin/hdiutil", [
+            guard let attach = try? runner.runTool("/usr/bin/hdiutil", [
                 "attach", archivePath, "-nobrowse", "-readonly", "-mountpoint", mountDir
             ], timeout: 120), attach.succeeded else {
                 onLine("✗ 挂载 dmg 失败")
@@ -1895,7 +2024,7 @@ final class DesktopAppCore {
 
         defer {
             if let mnt = mountedVolume {
-                _ = try? core.runTool("/usr/bin/hdiutil", ["detach", mnt, "-quiet"], timeout: 30)
+                _ = try? runner.runTool("/usr/bin/hdiutil", ["detach", mnt, "-quiet"], timeout: 30)
             }
         }
 
@@ -1974,7 +2103,7 @@ final class DesktopAppCore {
         }
         if Self.isSafeAppBundlePath(app.path) {
             let escapedPattern = NSRegularExpression.escapedPattern(for: Self.lexicalCleanPath(app.path) + "/")
-            _ = try? core.runTool("/usr/bin/pkill", ["-f", "^" + escapedPattern], timeout: 5)
+            _ = try? runner.runTool("/usr/bin/pkill", ["-f", "^" + escapedPattern], timeout: 5)
         }
     }
 
@@ -2142,7 +2271,7 @@ final class DesktopAppCore {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let appleScript = "do shell script \"\(escaped)\" with administrator privileges"
-        guard let res = try? core.runTool("/usr/bin/osascript", ["-e", appleScript], timeout: 180) else {
+        guard let res = try? runner.runTool("/usr/bin/osascript", ["-e", appleScript], timeout: 180) else {
             return false
         }
         if !res.succeeded && !res.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

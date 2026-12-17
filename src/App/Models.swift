@@ -282,6 +282,44 @@ struct CleanCategoryItem: Codable {
     var canQuitAndClean: Bool       // 运行中时是否支持 UI 引导「安全退出应用后再清理」
     var score: Double?              // 推荐优先级打分 (0-100)
     var skipReason: String?         // 未自动推荐或被拦截的原因
+    var appIcon: String? = nil      // 关联应用图标 Data URL（来自 .app Bundle）
+}
+
+/// Git 仓库缓存信息
+struct GitRepoInfo: Codable {
+    var id: String                  // 仓库根目录标准路径
+    var name: String                // 项目名
+    var path: String                // 仓库根目录
+    var gitDirPath: String          // .git 目录路径
+    var gitSize: Int64              // .git 占用总字节
+    var packSize: Int64             // .git/objects 占用字节
+    var lfsSize: Int64              // .git/lfs/objects 占用字节
+    var lastCommitAt: Double?       // 最近提交时间戳
+    var modifiedAt: Double?         // .git 修改时间戳
+    var hasUncommitted: Bool        // 是否存在未提交改动
+    var branch: String              // 当前分支
+}
+
+/// Git 仓库扫描汇总
+struct GitScanOverview: Codable {
+    var repos: [GitRepoInfo]
+    var totalGitSize: Int64
+    var searchFolders: [String]
+    var defaultFolders: [String]
+    var customFolders: [String]
+    var scanDurationMs: Int
+}
+
+/// Git 仓库两阶段流式扫描事件
+struct GitScanStreamEvent: Codable {
+    var phase: String               // "skeleton" | "progress"
+    var generation: UInt64
+    var done: Int
+    var total: Int
+    var skeletonRepos: [GitRepoInfo]?
+    var partialRepos: [GitRepoInfo]?
+    var defaultFolders: [String]?
+    var customFolders: [String]?
 }
 
 /// 垃圾清理子项（展开目录后的具体文件或子目录）
@@ -306,6 +344,9 @@ struct CleanScanStreamEvent: Codable {
     var total: Int
     var item: CleanCategoryItem?
     var skeletonItems: [CleanCategoryItem]?
+    var partialSizes: [String: Int64]? = nil
+    var partialModifiedAt: [String: Double]? = nil
+    var removedIds: [String]? = nil
 }
 
 /// 垃圾清理扫描汇总

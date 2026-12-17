@@ -176,12 +176,26 @@ func runCleanSafetyTests() throws {
     check(icloudRes.containsSocketOrDataless, "must flag containsSocketOrDataless for .icloud placeholder")
     check(icloudRes.totalAllocatedSize == 0, ".icloud placeholder must count as 0B")
     print("✓ testICloudDatalessPlaceholderProtection")
+
+    // 9. 验证 JetBrains / PyCharm 路径防火墙：禁止整目录与 LocalHistory，仅放行白名单缓存子目录
+    check(!guarder.isSafeCleanPath("\(home)/Library/Caches/JetBrains"), "JetBrains root must be blocked")
+    check(!guarder.isSafeCleanPath("\(home)/Library/Caches/JetBrains/PyCharm2024.1"), "PyCharm2024.1 whole dir must be blocked")
+    check(!guarder.isSafeCleanPath("\(home)/Library/Caches/JetBrains/PyCharm2024.1/LocalHistory"), "PyCharm LocalHistory must be blocked")
+    check(guarder.isSafeCleanPath("\(home)/Library/Caches/JetBrains/PyCharm2024.1/caches"), "PyCharm caches subdir must be allowed")
+    check(guarder.isSafeCleanPath("\(home)/Library/Caches/JetBrains/PyCharm2024.1/jcef_cache"), "PyCharm jcef_cache subdir must be allowed")
+    print("✓ testJetBrainsPathFirewall")
+
+    // 10. 验证 HOMEBREW_NO_AUTOREMOVE=1 注入与主线程调用 gracefullyQuitApps 不死锁
+    check(BrewCore.shared.baseEnvironment()["HOMEBREW_NO_AUTOREMOVE"] == "1", "HOMEBREW_NO_AUTOREMOVE=1 must be injected")
+    let quitEmpty = CleanCore.shared.gracefullyQuitApps(bundleIds: [], timeout: 0.1)
+    check(quitEmpty.isEmpty, "gracefullyQuitApps with empty list must return cleanly on main thread")
+    print("✓ testBrewNoAutoremoveEnvAndQuitMainThreadSafety")
 }
 
 @main
 struct CleanSafetyTestRunner {
     static func main() throws {
         try runCleanSafetyTests()
-        print("ALL 8 CLEAN SAFETY REGRESSION TESTS PASSED")
+        print("ALL 10 CLEAN SAFETY REGRESSION TESTS PASSED")
     }
 }

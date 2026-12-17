@@ -11,7 +11,7 @@ final class NpmCore {
 
     static let shared = NpmCore()
 
-    private let core = BrewCore.shared
+    private let runner = ProcessRunner.shared
     private let fm = FileManager.default
     private let stateQueue = DispatchQueue(label: "com.brewmanager.npmcore.state")
     private var scannedGitnexusDirs = Set<String>()
@@ -66,63 +66,127 @@ final class NpmCore {
 
     /// gitnexus 注册表 + 各项目数据目录。
     /// 注册表之外的孤立 .gitnexus 目录（如手动改 HOME 跑过、注册表被清）一并返回，标记 valid=false。
-    func gitnexusData() -> [ToolDataEntry] {
+    /// 6.14 提速改造：使用 UnifiedFastSearchEngine 剪枝查找 + 5 并发 FastAPFSScanner + ScanCancellationToken。
+    func gitnexusData(token: ScanCancellationToken? = nil) -> [ToolDataEntry] {
+        if token?.isCancelled == true { return [] }
         let registryPath = NSHomeDirectory() + "/.gitnexus/registry.json"
-        var entries: [ToolDataEntry] = []
 
+        struct RawGitnexusCandidate {
+            let projectName: String
+            let projectPath: String
+            let dataDir: String
+            let indexedAt: String
+            let valid: Bool
+            let files: Int
+            let nodes: Int
+            let skipEmpty: Bool
+        }
+
+        var candidates: [RawGitnexusCandidate] = []
         if let data = fm.contents(atPath: registryPath),
            let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             for item in raw {
+                if token?.isCancelled == true { return [] }
                 guard let name = item["name"] as? String,
                       let projectPath = item["path"] as? String else { continue }
                 let storagePath = (item["storagePath"] as? String)
                     ?? (projectPath as NSString).appendingPathComponent(".gitnexus")
                 let stats = item["stats"] as? [String: Any] ?? [:]
-                entries.append(ToolDataEntry(
-                    tool: "gitnexus",
+                candidates.append(RawGitnexusCandidate(
                     projectName: name,
                     projectPath: projectPath,
                     dataDir: storagePath,
-                    size: Scanner.directorySize(storagePath),
                     indexedAt: (item["indexedAt"] as? String ?? "").prefix(10).description,
                     valid: fm.fileExists(atPath: projectPath),
                     files: (stats["files"] as? Int) ?? 0,
-                    nodes: (stats["nodes"] as? Int) ?? 0
+                    nodes: (stats["nodes"] as? Int) ?? 0,
+                    skipEmpty: false
                 ))
             }
         }
 
-        // 未注册的孤立目录：扫描项目根目录（深度 2，覆盖 worktrees）
-        let registered = Set(entries.map { standardize($0.dataDir) })
+        // 未注册的孤立目录：使用 UnifiedFastSearchEngine 剪枝并发查找（跳过 node_modules / .venv 等）
+        let registered = Set(candidates.map { standardize($0.dataDir) })
         let projectRoots = [
             NSHomeDirectory() + "/Documents/GitHub",
             NSHomeDirectory() + "/Documents/gitlab"
-        ]
-        for root in projectRoots {
-            guard fm.fileExists(atPath: root) else { continue }
-            let depth2 = enumerateDirs(root, maxDepth: 2)
-            for dir in depth2 {
-                let dataDir = (dir as NSString).appendingPathComponent(".gitnexus")
-                guard fm.fileExists(atPath: dataDir), !registered.contains(standardize(dataDir)) else { continue }
-                let size = Scanner.directorySize(dataDir)
-                guard size > 0 else { continue }   // 跳过空目录
-                let comps = dir.split(separator: "/").map(String.init)
-                let projectName = comps.count >= 2 ? comps[comps.count - 2] + "/" + comps[comps.count - 1] : (comps.last ?? dir)
-                entries.append(ToolDataEntry(
-                    tool: "gitnexus",
-                    projectName: "（未注册）" + projectName,
-                    projectPath: dir,
-                    dataDir: dataDir,
-                    size: size,
-                    indexedAt: "",
-                    valid: false,
-                    files: 0,
-                    nodes: 0
-                ))
+        ].filter { fm.fileExists(atPath: $0) }
+
+        if !projectRoots.isEmpty && token?.isCancelled != true {
+            var policy = DirectoryPrunePolicy.gitWorkspaceDefault
+            policy.maxDepth = 3
+            policy.stopDescendingAfterMatch = false
+            for root in projectRoots {
+                if token?.isCancelled == true { return [] }
+                let matched = UnifiedFastSearchEngine.shared.findDirectories(
+                    under: root,
+                    policy: policy,
+                    token: token,
+                    matchDirPredicate: { _, dirName, _ in dirName == ".gitnexus" }
+                )
+                for hit in matched {
+                    if token?.isCancelled == true { return [] }
+                    let dataDir = hit.path
+                    guard !registered.contains(standardize(dataDir)) else { continue }
+                    let dir = (dataDir as NSString).deletingLastPathComponent
+                    let comps = dir.split(separator: "/").map(String.init)
+                    let projectName = comps.count >= 2 ? comps[comps.count - 2] + "/" + comps[comps.count - 1] : (comps.last ?? dir)
+                    candidates.append(RawGitnexusCandidate(
+                        projectName: "（未注册）" + projectName,
+                        projectPath: dir,
+                        dataDir: dataDir,
+                        indexedAt: "",
+                        valid: false,
+                        files: 0,
+                        nodes: 0,
+                        skipEmpty: true
+                    ))
+                }
             }
         }
 
-        let sorted = entries.sorted { $0.size > $1.size }
+        guard !candidates.isEmpty, token?.isCancelled != true else { return [] }
+
+        var results: [ToolDataEntry?] = Array(repeating: nil, count: candidates.count)
+        let lock = NSLock()
+        let pool = OperationQueue()
+        pool.name = "com.brewmanager.npm.gitnexus"
+        pool.maxConcurrentOperationCount = 5
+        pool.qualityOfService = .userInitiated
+
+        for (idx, c) in candidates.enumerated() {
+            pool.addOperation {
+                if token?.isCancelled == true { return }
+                FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+                let size = FastAPFSScanner.shared.fastDirectorySize(
+                    at: c.dataDir,
+                    token: token,
+                    useCache: true,
+                    maxEntries: 300_000,
+                    maxDepth: 16
+                )
+                if token?.isCancelled == true { return }
+                if c.skipEmpty && size <= 0 { return }
+                let entry = ToolDataEntry(
+                    tool: "gitnexus",
+                    projectName: c.projectName,
+                    projectPath: c.projectPath,
+                    dataDir: c.dataDir,
+                    size: size,
+                    indexedAt: c.indexedAt,
+                    valid: c.valid,
+                    files: c.files,
+                    nodes: c.nodes
+                )
+                lock.lock()
+                results[idx] = entry
+                lock.unlock()
+            }
+        }
+        pool.waitUntilAllOperationsAreFinished()
+        if token?.isCancelled == true { return [] }
+
+        let sorted = results.compactMap { $0 }.sorted { $0.size > $1.size }
         stateQueue.sync {
             scannedGitnexusDirs = Set(sorted.map { standardize($0.dataDir) })
         }
@@ -207,11 +271,11 @@ final class NpmCore {
             return
         }
         onLine("$ npm cache clean --force")
-        core.streamTool(
+        runner.streamTool(
             npm,
             ["cache", "clean", "--force"],
             timeout: 600,
-            environment: core.baseEnvironmentForTools()
+            environment: runner.baseEnvironmentForTools()
         ) { line in
             onLine(line)
         } completion: { code in
@@ -321,7 +385,7 @@ final class NpmCore {
     /// npm 全局前缀：优先 npm config，找不到则退回常见路径
     private func detectGlobalPrefix() -> String {
         if let npm = findNpm(),
-           let result = try? core.runTool(npm, ["prefix", "-g"], timeout: 30),
+           let result = try? runner.runTool(npm, ["prefix", "-g"], timeout: 30),
            result.succeeded {
             let value = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             if !value.isEmpty { return value }
@@ -416,7 +480,7 @@ extension NpmCore {
             if fm.fileExists(atPath: cachePrefix) {
                 lock.lock(); globalPrefix = cachePrefix; lock.unlock()
             } else if let npm = ["/opt/homebrew/bin/npm", "/usr/local/bin/npm"].first(where: { fm.isExecutableFile(atPath: $0) }),
-                      let res = try? BrewCore.shared.runTool(npm, ["prefix", "-g"], timeout: 10),
+                      let res = try? ProcessRunner.shared.runTool(npm, ["prefix", "-g"], timeout: 10),
                       res.succeeded {
                 let val = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !val.isEmpty {

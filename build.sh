@@ -36,8 +36,11 @@ STAGE="$WORK_TMP/$APP_NAME.app"
 
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
-echo "==> 编译 Swift（通用二进制：arm64 + x86_64，源文件自动收集 src/*.swift）"
-SOURCES=(src/*.swift)
+echo "==> 编译 Swift（通用二进制：arm64 + x86_64，源文件自动收集 src/**/*.swift）"
+SOURCES=()
+while IFS= read -r f; do
+    SOURCES+=("$f")
+done < <(find src -name '*.swift' | sort)
 ARCH_BINS=()
 for ARCH in arm64 x86_64; do
     OUT_BIN="$BUILD_DIR/$EXEC_NAME-$ARCH"

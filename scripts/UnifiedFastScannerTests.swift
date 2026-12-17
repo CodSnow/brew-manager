@@ -116,6 +116,69 @@ func runUnifiedFastScannerTests() throws {
         check(CleanScanCache.shared.lookup(path: dir.path) == nil, "被取消的不完整扫描绝不能污染 CleanScanCache")
         print("✓ testFastDirectorySizeRespectsCancellationAndSkipsCacheWrite")
     }
+
+    // 5. 扫描吞吐与 FSEvents 缓存加速回归测试（1500 文件冷扫 < 1.0s，热缓存命中 < 5ms）
+    do {
+        let perfRoot = sandboxRoot.appendingPathComponent("perf-1500")
+        let payload = Data(repeating: 0x5A, count: 1024)
+        for d in 0..<30 {
+            let sub = perfRoot.appendingPathComponent("dir-\(d)")
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            for f in 0..<50 {
+                try payload.write(to: sub.appendingPathComponent("file-\(f).dat"))
+            }
+        }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let coldRes = FastAPFSScanner.shared.scanDirectory(at: perfRoot.path, collectTopLevelChildren: true)
+        let coldElapsed = CFAbsoluteTimeGetCurrent() - t0
+        check(coldRes.leafFileCount == 1500, "coldRes.leafFileCount must be 1500, got \(coldRes.leafFileCount)")
+        check(coldRes.topLevelChildren.count == 30, "topLevelChildren.count must be 30")
+        check(coldElapsed < 1.0, "1500 files getattrlistbulk cold scan must finish < 1.0s, took \(coldElapsed)s")
+
+        CleanScanCache.shared.store(path: perfRoot.path, result: coldRes)
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let warmBytes = FastAPFSScanner.shared.fastDirectorySize(at: perfRoot.path, useCache: true)
+        let warmElapsed = CFAbsoluteTimeGetCurrent() - t1
+        check(warmBytes == coldRes.totalAllocatedSize, "warm cache size must match cold size")
+        check(warmElapsed < 0.01, "CleanScanCache hit must finish < 10ms, took \(warmElapsed)s")
+        print(String(format: "✓ testFastAPFSScannerThroughputAndCacheSpeedup (cold=%.1fms, warm=%.3fms)", coldElapsed * 1000, warmElapsed * 1000))
+    }
+
+    // 6. 200 包依赖簇 O(M) 体积增量刷新性能回归测试（< 20ms）
+    do {
+        var pkgs: [PackageInfo] = []
+        for i in 0..<200 {
+            var p = PackageInfo.empty(id: "formula:pkg\(i)", name: "pkg\(i)", kind: "formula")
+            p.requested = (i % 4 == 0)
+            p.dependencies = (i + 1 < 200 && i % 4 == 0) ? ["pkg\(i + 1)", "pkg\(min(199, i + 2))"] : []
+            p.size = Int64((i + 1) * 1024)
+            pkgs.append(p)
+        }
+        let snap = ScanSnapshot(packages: pkgs, scannedAt: Date())
+        let topology = DependencyClusterEngine.buildTopology(from: snap)
+        let sizesByName = Dictionary(uniqueKeysWithValues: pkgs.map { ($0.name, $0.size) })
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let clusters = DependencyClusterEngine.materializeClusters(topology: topology, sizesByName: sizesByName)
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+        check(clusters.count == 50, "200 pkgs with 1/4 requested must produce 50 clusters")
+        check(elapsed < 0.02, "O(M) materializeClusters for 200 pkgs must finish < 20ms, took \(elapsed)s")
+        print(String(format: "✓ testDependencyClusterO_M_RefreshSpeed (elapsed=%.3fms)", elapsed * 1000))
+    }
+
+    // 7. 全域 FSEvents 监听根与图标内存缓存回归验证
+    do {
+        let roots = CleanScanCache.allModuleWatchRoots().map { $0.lowercased() }
+        check(roots.contains(where: { $0.hasSuffix("/library/caches") }), "allModuleWatchRoots must include ~/Library/Caches")
+        check(CleanCore.cachedAppIconIfPresent(forBundlePath: nil) == nil, "nil bundlePath must safely return nil")
+        check(CleanCore.cachedAppIconIfPresent(forBundlePath: "/nonexistent/App.app") == nil, "nonexistent app must return nil cleanly")
+        check(CleanCore.shared.resolveMissingIcons(appIds: []).isEmpty, "empty appIds must return empty map")
+        let cancelTok = ScanCancellationToken(generation: 100)
+        cancelTok.cancel()
+        check(NpmCore.shared.gitnexusData(token: cancelTok).isEmpty, "gitnexusData must respect cancellation token")
+        print("✓ testAllModuleWatchRootsAndIconCache")
+    }
 }
 
 @main
@@ -123,7 +186,7 @@ struct UnifiedFastScannerTestsRunner {
     static func main() {
         do {
             try runUnifiedFastScannerTests()
-            print("ALL 4 UNIFIED FAST SCANNER TESTS PASSED")
+            print("ALL 7 UNIFIED FAST SCANNER TESTS PASSED")
         } catch {
             fputs("Test runner error: \(error)\n", stderr)
             exit(1)

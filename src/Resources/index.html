@@ -200,7 +200,8 @@
             <div class="apps-sub" id="apps-sub">扫描 /Applications 与 ~/Applications 中非 Homebrew 管理的应用</div>
           </div>
           <div class="apps-actions">
-            <button class="btn ghost" id="apps-check">检查更新</button>
+            <button class="btn ghost" id="apps-history-btn">卸载历史与还原</button>
+            <button class="btn ghost" id="apps-check" hidden>检查更新</button>
           </div>
         </div>
         <div class="apps-table-head" id="apps-table-head">
@@ -232,11 +233,27 @@
         <div class="clean-cats" id="clean-cats">
           <button data-clean-cat="all" class="active">全部</button>
           <button data-clean-cat="apps">应用缓存</button>
-          <button data-clean-cat="browser">浏览器缓存</button>
           <button data-clean-cat="brew">Homebrew</button>
           <button data-clean-cat="system">系统与开发</button>
           <button data-clean-cat="downloads">下载文件夹</button>
+          <button data-clean-cat="git">Git 缓存</button>
         </div>
+        <div class="clean-dl-bar" id="clean-git-bar" hidden>
+          <div class="clean-dl-types" id="clean-git-ranges">
+            <button data-git-range="all" class="active">全部项目</button>
+            <button data-git-range="7d">7 天前</button>
+            <button data-git-range="30d">30 天前</button>
+            <button data-git-range="90d">90 天前</button>
+            <button data-git-range="365d">1 年前</button>
+          </div>
+          <div class="clean-dl-ops" id="clean-git-folders-ops">
+            <button class="apps-link-btn" id="clean-git-add-folder">+ 添加项目目录</button>
+            <button class="apps-link-btn" id="clean-git-rescan">重新扫描</button>
+            <button class="apps-link-btn" id="clean-git-sel-all">全选当前</button>
+            <button class="apps-link-btn" id="clean-git-unsel-all">全不选</button>
+          </div>
+        </div>
+        <div class="clean-git-folders" id="clean-git-folders" hidden></div>
         <div class="clean-dl-bar" id="clean-dl-bar" hidden>
           <div class="clean-dl-types" id="clean-dl-types">
             <button data-dl-type="all" class="active">全部文件</button>

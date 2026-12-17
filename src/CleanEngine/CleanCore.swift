@@ -16,6 +16,59 @@ final class CleanCore {
     private var lastItemsById: [String: CleanCategoryItem] = [:]
     private var lastChildrenByParentId: [String: [String: CleanChildItem]] = [:]
     private var lastBundlePathByItemId: [String: String] = [:]
+    private var lastBundlePathByAppId: [String: String] = [:]
+    private static let iconCacheLock = NSLock()
+    private static var iconCacheByBundlePath: [String: String] = [:]
+
+    /// 仅读取内存图标缓存，绝不在扫描热路径中同步触发 NSWorkspace / PNG 渲染
+    static func cachedAppIconIfPresent(forBundlePath bundlePath: String?) -> String? {
+        guard let bp = bundlePath, !bp.isEmpty else { return nil }
+        iconCacheLock.lock()
+        let hit = iconCacheByBundlePath[bp]
+        iconCacheLock.unlock()
+        guard let hit, !hit.isEmpty else { return nil }
+        return hit
+    }
+
+    /// 异步/按需批量解析缺失的应用图标（48px PNG，按 bundlePath 去重并单次主线程切换）
+    func resolveMissingIcons(appIds: [String]) -> [String: String] {
+        var bpByAppId: [String: String] = [:]
+        stateQueue.sync {
+            for aid in appIds {
+                if let bp = self.lastBundlePathByAppId[aid], !bp.isEmpty {
+                    bpByAppId[aid] = bp
+                }
+            }
+        }
+        guard !bpByAppId.isEmpty else { return [:] }
+
+        var result: [String: String] = [:]
+        var missingPaths: [String] = []
+        Self.iconCacheLock.lock()
+        for (aid, bp) in bpByAppId {
+            if let hit = Self.iconCacheByBundlePath[bp] {
+                if !hit.isEmpty { result[aid] = hit }
+            } else {
+                missingPaths.append(bp)
+            }
+        }
+        Self.iconCacheLock.unlock()
+
+        if !missingPaths.isEmpty {
+            let rendered = Scanner.iconDataURLs(forAppPaths: missingPaths, size: 48)
+            Self.iconCacheLock.lock()
+            for bp in Set(missingPaths) {
+                Self.iconCacheByBundlePath[bp] = rendered[bp] ?? ""
+            }
+            Self.iconCacheLock.unlock()
+            for (aid, bp) in bpByAppId where result[aid] == nil {
+                if let url = rendered[bp], !url.isEmpty {
+                    result[aid] = url
+                }
+            }
+        }
+        return result
+    }
 
     // 分级冷却期常量（秒）
     static let tier0CacheCooldown: TimeInterval = 72 * 3600       // 72 小时
@@ -257,7 +310,7 @@ final class CleanCore {
             let idInfo = guarder.resolveAppIdentity(for: spec.appId, installed: installedApps)
             registerDirItem(
                 id: spec.id,
-                category: "browser",
+                category: "apps",
                 name: spec.name,
                 detail: "仅清理过期网页与图片缓存叶文件，保留目录骨架、书签、密码与登录态",
                 path: full,
@@ -271,7 +324,7 @@ final class CleanCore {
         }
 
         // 3. 微信 / 企业微信高敏感数据（Tier 2，严格叶目录去重，消除父子目录重叠双算）
-        collectWeChatAndWeComLeafData(userLib: userLib) { id, appId, appName, name, detail, path in
+        Self.collectWeChatAndWeComLeafData(userLib: userLib) { id, appId, appName, name, detail, path in
             let idInfo = guarder.resolveAppIdentity(for: appId, installed: installedApps)
             registerDirItem(
                 id: id,
@@ -292,6 +345,17 @@ final class CleanCore {
         coveredPaths.insert(URL(fileURLWithPath: core.cacheDir).standardizedFileURL.path.lowercased())
         coveredPaths.insert("\(userLib)/Caches/google".lowercased())
         coveredPaths.insert("\(userLib)/Caches/pip".lowercased())
+        coveredPaths.insert("\(userLib)/Caches/jetbrains".lowercased())
+
+        collectJetBrainsCaches(userLib: userLib, installedApps: installedApps) { cand in
+            registerDirItem(
+                id: cand.id, category: cand.category, name: cand.name, detail: cand.detail,
+                path: cand.path, tier: cand.tier, cleanKind: cand.cleanKind,
+                cooldown: cand.cooldown, appId: cand.appId, appName: cand.appName,
+                displayGroup: cand.displayGroup, bundlePath: cand.bundlePath,
+                extraProcs: cand.extraProcs, minSize: cand.minSize, subType: cand.subType
+            )
+        }
 
         collectCategorizedAppCaches(
             userLib: userLib,
@@ -435,73 +499,66 @@ final class CleanCore {
     }
 
     /// 微信与企业微信去重扫描：仅收录互不重叠的叶数据目录，杜绝父子目录双算与联删冲突
-    private func collectWeChatAndWeComLeafData(
+    static func collectWeChatAndWeComLeafData(
         userLib: String,
         add: (_ id: String, _ appId: String, _ appName: String, _ name: String, _ detail: String, _ path: String) -> Void
     ) {
+        let fm = FileManager.default
+        let engine = UnifiedFastSearchEngine.shared
         let wxId = "com.tencent.xinwechat"
         let wxName = "微信 (WeChat)"
         let wecomId = "com.tencent.weworkmac"
         let wecomName = "企业微信 (WeCom)"
 
         let wechatAppSup = "\(userLib)/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat"
-        if let verDirs = try? fm.contentsOfDirectory(atPath: wechatAppSup) {
-            for ver in verDirs where !ver.hasPrefix(".") {
-                let verPath = (wechatAppSup as NSString).appendingPathComponent(ver)
-                guard let acctDirs = try? fm.contentsOfDirectory(atPath: verPath) else { continue }
-                for acct in acctDirs where !acct.hasPrefix(".") && acct.count >= 8 {
-                    let acctPath = (verPath as NSString).appendingPathComponent(acct)
-                    let shortAcct = String(acct.prefix(6))
-                    let targets: [(sub: String, name: String, detail: String)] = [
-                        ("Message/MessageTemp", "微信 (\(shortAcct)) 自动下载与临时媒体", "含群聊自动下载的图片、视频与文件，请展开人工核对（不动聊天数据库）"),
-                        ("Backup", "微信 (\(shortAcct)) 手机聊天备份", "⚠ 本地备份的手机微信聊天记录，删除后不可恢复")
-                    ]
-                    for t in targets {
-                        let p = (acctPath as NSString).appendingPathComponent(t.sub)
-                        if fm.fileExists(atPath: p) {
-                            add("social:wx3:\(acct):\(t.sub)", wxId, wxName, t.name, t.detail, p)
-                        }
+        for verEntry in engine.listImmediateSubdirectories(at: wechatAppSup) {
+            for acctEntry in engine.listImmediateSubdirectories(at: verEntry.path) where acctEntry.name.count >= 8 {
+                let acct = acctEntry.name
+                let acctPath = acctEntry.path
+                let shortAcct = String(acct.prefix(6))
+                let targets: [(sub: String, name: String, detail: String)] = [
+                    ("Message/MessageTemp", "微信 (\(shortAcct)) 自动下载与临时媒体", "含群聊自动下载的图片、视频与文件，请展开人工核对（不动聊天数据库）"),
+                    ("Backup", "微信 (\(shortAcct)) 手机聊天备份", "⚠ 本地备份的手机微信聊天记录，删除后不可恢复")
+                ]
+                for t in targets {
+                    let p = (acctPath as NSString).appendingPathComponent(t.sub)
+                    if fm.fileExists(atPath: p) {
+                        add("social:wx3:\(acct):\(t.sub)", wxId, wxName, t.name, t.detail, p)
                     }
                 }
             }
         }
 
         let xwechatRoot = "\(userLib)/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
-        if let accts = try? fm.contentsOfDirectory(atPath: xwechatRoot) {
-            for acct in accts where !acct.hasPrefix(".") {
-                let acctPath = (xwechatRoot as NSString).appendingPathComponent(acct)
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: acctPath, isDirectory: &isDir), isDir.boolValue else { continue }
-                let targets: [(sub: String, name: String, detail: String)] = [
-                    ("msg/file", "微信 (\(acct)) 自动下载与接收文件", "接收与自动下载的各类文件，请展开逐项核对"),
-                    ("msg/attach", "微信 (\(acct)) 图片与视频附件", "聊天中自动下载的图片、视频与缩略图"),
-                    ("cache", "微信 (\(acct)) 账号临时缓存", "该账号下的本地临时缓存")
-                ]
-                for t in targets {
-                    let p = (acctPath as NSString).appendingPathComponent(t.sub)
-                    if fm.fileExists(atPath: p) {
-                        add("social:wx4:\(acct):\(t.sub)", wxId, wxName, t.name, t.detail, p)
-                    }
+        for acctEntry in engine.listImmediateSubdirectories(at: xwechatRoot) {
+            let acct = acctEntry.name
+            let acctPath = acctEntry.path
+            let targets: [(sub: String, name: String, detail: String)] = [
+                ("msg/file", "微信 (\(acct)) 自动下载与接收文件", "接收与自动下载的各类文件，请展开逐项核对"),
+                ("msg/attach", "微信 (\(acct)) 图片与视频附件", "聊天中自动下载的图片、视频与缩略图"),
+                ("cache", "微信 (\(acct)) 账号临时缓存", "该账号下的本地临时缓存")
+            ]
+            for t in targets {
+                let p = (acctPath as NSString).appendingPathComponent(t.sub)
+                if fm.fileExists(atPath: p) {
+                    add("social:wx4:\(acct):\(t.sub)", wxId, wxName, t.name, t.detail, p)
                 }
             }
         }
 
         let wecomProfiles = "\(userLib)/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles"
-        if let profiles = try? fm.contentsOfDirectory(atPath: wecomProfiles) {
-            for prof in profiles where !prof.hasPrefix(".") {
-                let profPath = (wecomProfiles as NSString).appendingPathComponent(prof)
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: profPath, isDirectory: &isDir), isDir.boolValue else { continue }
-                let shortProf = String(prof.prefix(8))
-                let targets: [(sub: String, name: String, detail: String)] = [
-                    ("Caches/Files", "企业微信 (\(shortProf)) 自动下载与接收文件", "聊天中自动下载的文件与文档，请展开核对"),
-                    ("Caches/Images", "企业微信 (\(shortProf)) 聊天图片缓存", "会话自动下载的图片缓存")
-                ]
-                for t in targets {
-                    let p = (profPath as NSString).appendingPathComponent(t.sub)
-                    if fm.fileExists(atPath: p) {
-                        add("social:wecom:\(prof):\(t.sub)", wecomId, wecomName, t.name, t.detail, p)
-                    }
+        for profEntry in engine.listImmediateSubdirectories(at: wecomProfiles) {
+            let prof = profEntry.name
+            let profPath = profEntry.path
+            let shortProf = String(prof.prefix(8))
+            let targets: [(sub: String, name: String, detail: String)] = [
+                ("Caches/Files", "企业微信 (\(shortProf)) 自动下载与接收文件", "聊天中自动下载的文件与文档，请展开核对"),
+                ("Caches/Images", "企业微信 (\(shortProf)) 聊天图片缓存", "会话自动下载的图片缓存")
+            ]
+            for t in targets {
+                let p = (profPath as NSString).appendingPathComponent(t.sub)
+                if fm.fileExists(atPath: p) {
+                    add("social:wecom:\(prof):\(t.sub)", wecomId, wecomName, t.name, t.detail, p)
                 }
             }
         }
@@ -743,55 +800,7 @@ final class CleanCore {
     // MARK: - Fail-Closed 推荐引擎（仅 Tier 0 且全通过 6 重闸门才可自动推荐）
 
     func applyRecommendationEngine(to items: inout [CleanCategoryItem]) {
-        let now = Date().timeIntervalSince1970
-
-        for i in items.indices {
-            var item = items[i]
-
-            let sizeMB = Double(max(0, item.size)) / (1024.0 * 1024.0)
-            let sizeScore = min(log10(sizeMB + 1.0) / log10(2049.0), 1.0) * 60.0
-            let effectiveMtime = item.latestLeafModifiedAt ?? item.modifiedAt
-            let ageDays = effectiveMtime.map { max(0.0, (now - $0) / 86400.0) } ?? 0.0
-            let ageScore = min(ageDays / 30.0, 1.0) * 40.0
-            item.score = (sizeScore + ageScore).rounded()
-
-            item.recommended = false
-
-            if item.isMountedImage {
-                item.skipReason = "磁盘映像挂载中（已锁定）"
-            } else if item.hasOpenFileHandle {
-                item.skipReason = item.skipReason ?? "进程正在读写文件句柄"
-            } else if item.isRunning == true {
-                item.skipReason = "应用/后台进程运行中"
-            } else if item.tier != 0 {
-                if item.skipReason == nil {
-                    item.skipReason = (item.tier == 1) ? "按需深度清理（不默认勾选）" : "高敏感项（需人工核对）"
-                }
-            } else if item.cleanKind == "skeleton-leaf-clean" || item.cleanKind == "trash-file" {
-                guard let leafMtime = effectiveMtime else {
-                    item.skipReason = "无法确认叶文件活跃时间（保守跳过）"
-                    item.defaultChecked = false
-                    items[i] = item
-                    continue
-                }
-                let elapsed = now - leafMtime
-                if elapsed < item.cooldownSeconds {
-                    let hours = Int(item.cooldownSeconds / 3600)
-                    item.skipReason = "\(hours)h 内有叶文件写入"
-                } else if item.size < Self.minTier0RecommendBytes {
-                    item.skipReason = "体积较小 (<1MB)"
-                } else {
-                    item.recommended = true
-                    item.skipReason = nil
-                }
-            } else {
-                item.recommended = false
-                item.skipReason = "非自动推荐类型"
-            }
-
-            item.defaultChecked = item.recommended
-            items[i] = item
-        }
+        SafetyGatePipeline.standard.apply(to: &items)
     }
 
     // MARK: - 展开目录子项（线程安全）
@@ -884,7 +893,7 @@ final class CleanCore {
 
     func gracefullyQuitApps(bundleIds: [String], timeout: TimeInterval = 5.0) -> [String: Bool] {
         let targets = Set(bundleIds.map { $0.lowercased() })
-        let matched: [NSRunningApplication] = DispatchQueue.main.sync {
+        let collectAndTerminate: () -> [NSRunningApplication] = {
             let apps = NSWorkspace.shared.runningApplications.filter { app in
                 guard let bid = app.bundleIdentifier?.lowercased() else { return false }
                 return targets.contains(bid) || targets.contains(where: { bid.hasPrefix($0 + ".") })
@@ -892,6 +901,9 @@ final class CleanCore {
             for app in apps { _ = app.terminate() }
             return apps
         }
+        let matched: [NSRunningApplication] = Thread.isMainThread
+            ? collectAndTerminate()
+            : DispatchQueue.main.sync(execute: collectAndTerminate)
 
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline && matched.contains(where: { !$0.isTerminated }) {
@@ -964,9 +976,6 @@ final class CleanCore {
                 }
             }
 
-            var batch = self.quarantine.beginBatch(storageMode: storageMode)
-            var failed = 0
-
             let liveFastRuntime = self.guarder.captureFastRuntimeSnapshot(
                 includeMountedImages: true,
                 checkSpotlight: false,
@@ -974,142 +983,38 @@ final class CleanCore {
             )
             let liveRuntime = liveFastRuntime.toLegacySnapshot()
 
+            var execContext = CleanExecutionContext(
+                batch: self.quarantine.beginBatch(storageMode: storageMode),
+                storageMode: storageMode,
+                brewSnapshot: brewSnapshot,
+                liveFastRuntime: liveFastRuntime,
+                liveRuntime: liveRuntime,
+                bundlePathsById: bundlePathsById,
+                childrenByParentId: [:],
+                onLine: onLine
+            )
+            var failed = 0
+
             for (item, childPaths) in validTargets {
-                switch item.cleanKind {
-                case "brew-cleanup", "brew-cleanup-all":
-                    let pruneAll = (item.cleanKind == "brew-cleanup-all")
-                    batch.cliCommands.append(pruneAll ? "HOMEBREW_NO_AUTOREMOVE=1 brew cleanup --prune=all" : "HOMEBREW_NO_AUTOREMOVE=1 brew cleanup")
-                    let sem = DispatchSemaphore(value: 0)
-                    var exitCode: Int32 = 1
-                    ActionRunner.shared.runCleanupHoldingLock(pruneAll: pruneAll, onLine: onLine) { code in
-                        exitCode = code
-                        sem.signal()
-                    }
-                    sem.wait()
-                    if exitCode != 0 { failed += 1 }
-
-                case "brew-autoremove":
-                    let sem = DispatchSemaphore(value: 0)
-                    var exitCode: Int32 = 1
-                    var removedRecords: [BrewRemovedRecord] = []
-                    ActionRunner.shared.runAutoremoveHoldingLock(snapshot: brewSnapshot, onLine: onLine) { code, removed in
-                        exitCode = code
-                        removedRecords = removed
-                        sem.signal()
-                    }
-                    sem.wait()
-                    batch.brewRemovedFormulae.append(contentsOf: removedRecords)
-                    if !removedRecords.isEmpty {
-                        let reinstallCmd = "brew install " + removedRecords.map { $0.name }.joined(separator: " ")
-                        batch.cliCommands.append("恢复命令：\(reinstallCmd)")
-                    }
-                    if exitCode != 0 { failed += 1 }
-
-                case "skeleton-leaf-clean", "trash-dir", "trash-file":
-                    let bp = bundlePathsById[item.id]
-                    let extraProcs: Set<String> = item.id.hasPrefix("sys:xcode-derived")
-                        ? ["xcode", "xcodebuild", "sourcekitservice", "swift-frontend", "clang"]
-                        : (item.id == "sys:pip" ? ["pip", "pip3", "python", "python3"] : [])
-
-                    if item.category == "downloads" {
-                        let realLower = URL(fileURLWithPath: item.path).resolvingSymlinksInPath().path.lowercased()
-                        if liveRuntime.mountedImagePaths.contains(realLower) || liveRuntime.mountedImagePaths.contains(item.path.lowercased()) {
-                            onLine("⚠ 已安全跳过（磁盘映像正处于挂载状态）：\(item.name)")
-                            continue
-                        }
-                    }
-
-                    if self.guarder.isAppOrToolRunning(
-                        appId: item.appId,
-                        bundlePath: bp,
-                        itemPath: item.path,
-                        extraProcessNames: extraProcs,
-                        runtime: liveRuntime
-                    ) || liveFastRuntime.hasOpenHandleFast(under: item.path)
-                        || ((item.category == "browser" || item.category == "apps") && self.guarder.hasActiveSQLiteWAL(in: item.path, withinSeconds: 120)) {
-                        onLine("⚠ 已安全跳过（执行前复检到应用/进程处于运行状态、持有句柄或 WAL 活跃）：\(item.name)")
-                        continue
-                    }
-
-                    if let subPaths = childPaths {
-                        let allowedChildren: [String: CleanChildItem] = self.stateQueue.sync {
-                            self.lastChildrenByParentId[item.id] ?? [:]
-                        }
-                        for cp in subPaths {
-                            guard allowedChildren[cp] != nil,
-                                  self.guarder.isSafeCleanPath(cp),
-                                  !self.guarder.isDangerousFileObject(cp),
-                                  !liveFastRuntime.hasOpenHandleFast(under: cp) else {
-                                onLine("⚠ 安全拦截：已跳过非受控、活跃或危险路径 \(cp)")
-                                failed += 1
-                                continue
-                            }
-                            guard self.fm.fileExists(atPath: cp) else { continue }
-                            let sz = allowedChildren[cp]?.size ?? 0
-                            do {
-                                let tx = try self.quarantine.stageEntry(
-                                    batchId: batch.batchId,
-                                    originalPath: cp,
-                                    itemId: item.id,
-                                    appId: item.appId,
-                                    appName: item.appName,
-                                    category: item.category,
-                                    size: sz,
-                                    storageMode: storageMode
-                                )
-                                batch.items.append(tx)
-                                self.appendCleanAuditLog(batchId: batch.batchId, id: item.id, path: cp, stored: tx.storedPath, size: sz, status: "staged-\(storageMode.rawValue)")
-                                onLine("✓ 已安全隔离（可一键撤销）：\((cp as NSString).lastPathComponent)")
-                            } catch {
-                                self.appendCleanAuditLog(batchId: batch.batchId, id: item.id, path: cp, stored: "", size: sz, status: "failed:\(error.localizedDescription)")
-                                onLine("✗ 清理失败 \(cp)：\(error.localizedDescription)")
-                                failed += 1
-                            }
-                        }
-                    } else if item.cleanKind == "skeleton-leaf-clean" {
-                        let res = self.cleanDirectoryPreservingSkeleton(
-                            item: item,
-                            batchId: batch.batchId,
-                            storageMode: storageMode,
-                            runtime: liveRuntime,
-                            onLine: onLine
-                        )
-                        batch.items.append(contentsOf: res.staged)
-                        failed += res.failedCount
-                    } else {
-                        guard self.guarder.isSafeCleanPath(item.path),
-                              !self.guarder.isDangerousFileObject(item.path),
-                              !liveRuntime.hasOpenHandle(under: item.path) else {
-                            onLine("⚠ 安全拦截：已跳过危险或占用路径 \(item.path)")
-                            failed += 1
-                            continue
-                        }
-                        guard self.fm.fileExists(atPath: item.path) else { continue }
-                        do {
-                            let tx = try self.quarantine.stageEntry(
-                                batchId: batch.batchId,
-                                originalPath: item.path,
-                                itemId: item.id,
-                                appId: item.appId,
-                                appName: item.appName,
-                                category: item.category,
-                                size: item.size,
-                                storageMode: storageMode
-                            )
-                            batch.items.append(tx)
-                            self.appendCleanAuditLog(batchId: batch.batchId, id: item.id, path: item.path, stored: tx.storedPath, size: item.size, status: "staged-\(storageMode.rawValue)")
-                            onLine("✓ 已安全隔离：\(item.name)（可一键撤销）")
-                        } catch {
-                            self.appendCleanAuditLog(batchId: batch.batchId, id: item.id, path: item.path, stored: "", size: item.size, status: "failed:\(error.localizedDescription)")
-                            onLine("✗ 清理失败 \(item.name)：\(error.localizedDescription)")
-                            failed += 1
-                        }
-                    }
-
-                default:
-                    break
+                let allowedChildren: [String: CleanChildItem] = self.stateQueue.sync {
+                    self.lastChildrenByParentId[item.id] ?? [:]
                 }
+                var itemCtx = CleanExecutionContext(
+                    batch: execContext.batch,
+                    storageMode: execContext.storageMode,
+                    brewSnapshot: execContext.brewSnapshot,
+                    liveFastRuntime: execContext.liveFastRuntime,
+                    liveRuntime: execContext.liveRuntime,
+                    bundlePathsById: execContext.bundlePathsById,
+                    childrenByParentId: allowedChildren,
+                    onLine: execContext.onLine
+                )
+                let ok = CleanExecutorDispatcher.shared.execute(item: item, childPaths: childPaths, context: &itemCtx)
+                execContext.batch = itemCtx.batch
+                if !ok { failed += 1 }
             }
+
+            var batch = execContext.batch
 
             let modeHint = (storageMode == .quarantine)
                 ? "已安全移入隔离区（可在「恢复中心」免权限一键撤销；清空隔离区后释放物理磁盘空间）"
@@ -1120,11 +1025,23 @@ final class CleanCore {
             if !batch.items.isEmpty {
                 onLine("ℹ 批次号：\(batch.batchId) · \(modeHint)")
             }
+
+            // 清理完成后立即同步失效涉及路径的 FSEvents 体积缓存，消除 500ms 防抖窗口期竞态
+            var affectedPaths: [String] = []
+            for (item, childPaths) in validTargets {
+                if !item.path.isEmpty { affectedPaths.append(item.path) }
+                if let childPaths { affectedPaths.append(contentsOf: childPaths) }
+                if item.cleanKind.hasPrefix("brew-") {
+                    affectedPaths.append(contentsOf: [self.core.cellar, self.core.caskroom, self.core.cacheDir])
+                }
+            }
+            CleanScanCache.shared.invalidatePaths(affectedPaths)
+
             completion(failed == 0 ? 0 : 1, batch.batchId)
         }
     }
 
-    private func cleanDirectoryPreservingSkeleton(
+    func cleanDirectoryPreservingSkeleton(
         item: CleanCategoryItem,
         batchId: String,
         storageMode: CleanStorageMode,
@@ -1222,7 +1139,7 @@ final class CleanCore {
         return (v?.contentModificationDate ?? v?.addedToDirectoryDate ?? v?.creationDate)?.timeIntervalSince1970
     }
 
-    private func appendCleanAuditLog(batchId: String, id: String, path: String, stored: String, size: Int64, status: String) {
+    func appendCleanAuditLog(batchId: String, id: String, path: String, stored: String, size: Int64, status: String) {
         let logDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/BrewManager")
         try? fm.createDirectory(atPath: logDir, withIntermediateDirectories: true)
         let logFile = (logDir as NSString).appendingPathComponent("clean-audit.log")
@@ -1253,6 +1170,165 @@ final class CleanCore {
         stateQueue.sync {
             self.lastChildrenByParentId[parentId] = map
         }
+    }
+
+    struct CleanPartialRefreshResult: Codable {
+        var updatedItems: [CleanCategoryItem]
+        var removedIds: [String]
+        var childrenByParentId: [String: [CleanChildItem]]
+        var totalSafeSize: Int64
+        var totalReviewSize: Int64
+        var totalCautionSize: Int64
+        var quarantineSize: Int64
+        var quarantineBatchCount: Int
+        var expiredQuarantineCount: Int
+    }
+
+    /// 局部精准刷新指定的清理条目：仅重扫受影响路径，不重扫其余未变动应用与系统目录
+    func refreshItems(ids: [String], expandedIds: [String] = []) -> CleanPartialRefreshResult {
+        FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+
+        let (existingItems, bundlePathsById): ([CleanCategoryItem], [String: String]) = stateQueue.sync {
+            let list = ids.compactMap { self.lastItemsById[$0] }
+            return (list, self.lastBundlePathByItemId)
+        }
+
+        let hasDownloads = existingItems.contains { $0.category == "downloads" }
+        let fastRuntime = guarder.captureFastRuntimeSnapshot(
+            includeMountedImages: hasDownloads,
+            checkSpotlight: false,
+            forceRefresh: true
+        )
+        let legacyRuntime = fastRuntime.toLegacySnapshot()
+        let expandedSet = Set(expandedIds)
+
+        var updatedItems: [CleanCategoryItem] = []
+        var removedIds: [String] = []
+        var topChildrenUpdates: [String: [TopLevelChildMetric]] = [:]
+
+        for oldItem in existingItems {
+            if !oldItem.path.isEmpty {
+                CleanScanCache.shared.invalidatePaths([oldItem.path])
+            }
+
+            if oldItem.id == "brew:downloads-old" {
+                let (expiredBytes, expiredLatestMtime) = measureExpiredBrewDownloads(
+                    at: oldItem.path,
+                    cooldown: Self.brewDownloadCooldown
+                )
+                if expiredBytes < Self.minTier0RecommendBytes {
+                    removedIds.append(oldItem.id)
+                    continue
+                }
+                var copy = oldItem
+                copy.size = expiredBytes
+                copy.modifiedAt = expiredLatestMtime
+                copy.latestLeafModifiedAt = expiredLatestMtime
+                copy.isRunning = legacyRuntime.hasRunningExecutable(matchingTokens: ["brew"], bundlePath: nil)
+                updatedItems.append(copy)
+                continue
+            }
+
+            guard !oldItem.path.isEmpty, fm.fileExists(atPath: oldItem.path) else {
+                removedIds.append(oldItem.id)
+                continue
+            }
+
+            let scanRes = FastAPFSScanner.shared.scanDirectory(
+                at: oldItem.path,
+                collectTopLevelChildren: (oldItem.cleanKind != "trash-file")
+            )
+            if scanRes.totalAllocatedSize <= 0 {
+                removedIds.append(oldItem.id)
+                continue
+            }
+            CleanScanCache.shared.store(path: oldItem.path, result: scanRes)
+
+            let bp = bundlePathsById[oldItem.id]
+            let isOpenFD = fastRuntime.hasOpenHandleFast(under: oldItem.path)
+            let hasActiveWAL = (oldItem.category == "browser" || oldItem.category == "apps")
+                && guarder.hasActiveSQLiteWAL(in: oldItem.path, withinSeconds: 120)
+            let extraProcs: Set<String> = oldItem.id.hasPrefix("sys:xcode-derived")
+                ? ["xcode", "xcodebuild", "sourcekitservice", "swift-frontend", "clang"]
+                : (oldItem.id == "sys:pip" ? ["pip", "pip3", "python", "python3"] : [])
+            let isRunning = guarder.isAppOrToolRunning(
+                appId: oldItem.appId,
+                bundlePath: bp,
+                itemPath: oldItem.path,
+                extraProcessNames: extraProcs,
+                runtime: legacyRuntime
+            )
+            let topMod = (try? URL(fileURLWithPath: oldItem.path).resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate?.timeIntervalSince1970
+
+            var copy = oldItem
+            copy.size = scanRes.totalAllocatedSize
+            copy.modifiedAt = topMod
+            copy.latestLeafModifiedAt = scanRes.hitScanLimit ? Date().timeIntervalSince1970 : (scanRes.latestLeafModifiedAt ?? topMod)
+            copy.isRunning = isRunning
+            copy.hasOpenFileHandle = isOpenFD || hasActiveWAL || scanRes.containsSocketOrDataless || scanRes.hitScanLimit
+            if hasActiveWAL {
+                copy.skipReason = "SQLite WAL 日志近期活跃"
+            } else if scanRes.containsSocketOrDataless {
+                copy.skipReason = "含活跃 Socket 或云占位符"
+            } else if scanRes.hitScanLimit {
+                copy.skipReason = "目录过大（保守跳过自动推荐）"
+            } else if oldItem.category != "downloads" {
+                copy.skipReason = nil
+            }
+            updatedItems.append(copy)
+            topChildrenUpdates[oldItem.id] = scanRes.topLevelChildren
+        }
+
+        if !updatedItems.isEmpty {
+            applyRecommendationEngine(to: &updatedItems)
+        }
+
+        let st = CleanScanCoordinatorState.shared
+        st.lock.lock()
+        for rid in removedIds {
+            st.cachedTopChildrenByItemId.removeValue(forKey: rid)
+        }
+        for (pid, kids) in topChildrenUpdates {
+            st.cachedTopChildrenByItemId[pid] = kids
+        }
+        st.lock.unlock()
+
+        var childrenOut: [String: [CleanChildItem]] = [:]
+        for item in updatedItems where expandedSet.contains(item.id) {
+            childrenOut[item.id] = listChildrenFast(parentId: item.id)
+        }
+
+        let (totalSafe, totalReview, totalCaution): (Int64, Int64, Int64) = stateQueue.sync {
+            for rid in removedIds {
+                self.lastItemsById.removeValue(forKey: rid)
+                self.lastChildrenByParentId.removeValue(forKey: rid)
+            }
+            for item in updatedItems {
+                self.lastItemsById[item.id] = item
+                if !expandedSet.contains(item.id) {
+                    self.lastChildrenByParentId.removeValue(forKey: item.id)
+                }
+            }
+            let all = self.lastItemsById.values
+            let s = all.filter { $0.tier == 0 }.reduce(Int64(0)) { $0 + max(0, $1.size) }
+            let r = all.filter { $0.tier == 1 }.reduce(Int64(0)) { $0 + max(0, $1.size) }
+            let c = all.filter { $0.tier == 2 }.reduce(Int64(0)) { $0 + max(0, $1.size) }
+            return (s, r, c)
+        }
+
+        let qSummary = quarantine.summary()
+        return CleanPartialRefreshResult(
+            updatedItems: updatedItems,
+            removedIds: removedIds,
+            childrenByParentId: childrenOut,
+            totalSafeSize: totalSafe,
+            totalReviewSize: totalReview,
+            totalCautionSize: totalCaution,
+            quarantineSize: qSummary.totalSize,
+            quarantineBatchCount: qSummary.activeBatchCount,
+            expiredQuarantineCount: qSummary.expiredBatchCount
+        )
     }
 }
 
@@ -1302,6 +1378,8 @@ extension CleanCore {
     func scanProgressive(
         brewSnapshot: ScanSnapshot?,
         includeDownloads: Bool = false,
+        workspaceRoots: [String] = [],
+        enabledPlugins: Set<String>? = nil,
         onEvent: ((CleanScanStreamEvent) -> Void)? = nil,
         completion: @escaping (CleanScanOverview?, Bool) -> Void
     ) {
@@ -1352,12 +1430,15 @@ extension CleanCore {
                 auxGroup.leave()
             }
 
-            // 3. 阶段 1：快速枚举本地候选骨架（不递归统计体积，通常 <100ms）
+            // 3. 阶段 1：通过插件编排器统一枚举全部特化与公共插件候选骨架（不递归统计体积，通常 <100ms）
             let candidates = self.discoverLocalCandidatesFast(
                 home: home,
                 userLib: userLib,
                 installedApps: installedApps,
-                includeDownloads: includeDownloads
+                includeDownloads: includeDownloads,
+                workspaceRoots: workspaceRoots,
+                enabledPlugins: enabledPlugins,
+                token: token
             )
             if token.isCancelled {
                 onEvent?(CleanScanStreamEvent(phase: "cancelled", generation: gen, done: 0, total: candidates.count, item: nil, skeletonItems: nil))
@@ -1373,7 +1454,8 @@ extension CleanCore {
                     subType: c.subType, recommended: false, modifiedAt: nil, latestLeafModifiedAt: nil,
                     cooldownSeconds: c.cooldown, appId: c.appId, appName: c.appName,
                     displayGroup: c.displayGroup, isRunning: nil, hasOpenFileHandle: false,
-                    isMountedImage: false, canQuitAndClean: c.bundlePath != nil, score: 0, skipReason: "扫描中…"
+                    isMountedImage: false, canQuitAndClean: c.bundlePath != nil, score: 0, skipReason: "扫描中…",
+                    appIcon: Self.cachedAppIconIfPresent(forBundlePath: c.bundlePath)
                 )
             }
             onEvent?(CleanScanStreamEvent(
@@ -1394,6 +1476,10 @@ extension CleanCore {
             var permDeniedSamples: [String] = []
             var totalDataless = 0
             var totalSharedClones: Int64 = 0
+            var pendingSizes: [String: Int64] = [:]
+            var pendingDates: [String: Double] = [:]
+            var pendingRemoved: [String] = []
+            var lastEmit = Date().timeIntervalSince1970
 
             for cand in candidates {
                 pool.addOperation {
@@ -1417,6 +1503,7 @@ extension CleanCore {
 
                     guard !scanRes.wasCancelled, !token.isCancelled else { return }
 
+                    var emitPayload: CleanScanStreamEvent?
                     aggLock.lock()
                     finishedCount += 1
                     let doneNow = finishedCount
@@ -1428,13 +1515,36 @@ extension CleanCore {
                     }
                     if scanRes.totalAllocatedSize >= cand.minSize {
                         scanResultsById[cand.id] = (cand, scanRes)
+                        pendingSizes[cand.id] = scanRes.totalAllocatedSize
+                        if let m = scanRes.latestLeafModifiedAt {
+                            pendingDates[cand.id] = m
+                        }
+                    } else {
+                        pendingRemoved.append(cand.id)
+                    }
+                    let now = Date().timeIntervalSince1970
+                    if doneNow == candidates.count || (pendingSizes.count + pendingRemoved.count) >= 8 || (now - lastEmit) >= 0.10 {
+                        lastEmit = now
+                        emitPayload = CleanScanStreamEvent(
+                            phase: "progress",
+                            generation: gen,
+                            done: doneNow,
+                            total: candidates.count,
+                            item: nil,
+                            skeletonItems: nil,
+                            partialSizes: pendingSizes.isEmpty ? nil : pendingSizes,
+                            partialModifiedAt: pendingDates.isEmpty ? nil : pendingDates,
+                            removedIds: pendingRemoved.isEmpty ? nil : pendingRemoved
+                        )
+                        pendingSizes.removeAll(keepingCapacity: true)
+                        pendingDates.removeAll(keepingCapacity: true)
+                        pendingRemoved.removeAll(keepingCapacity: true)
                     }
                     aggLock.unlock()
 
-                    onEvent?(CleanScanStreamEvent(
-                        phase: "progress", generation: gen, done: doneNow, total: candidates.count,
-                        item: nil, skeletonItems: nil
-                    ))
+                    if let emitPayload {
+                        onEvent?(emitPayload)
+                    }
                 }
             }
 
@@ -1461,11 +1571,15 @@ extension CleanCore {
             }
             var topChildrenCache: [String: [TopLevelChildMetric]] = [:]
             var bundlePathsById: [String: String] = [:]
+            var bundlePathsByAppId: [String: String] = [:]
 
             for (_, pair) in scanResultsById {
                 let (c, res) = pair
                 if let bp = c.bundlePath {
                     bundlePathsById[c.id] = bp
+                    if let aid = c.appId, !aid.isEmpty {
+                        bundlePathsByAppId[aid] = bp
+                    }
                 }
                 let isOpenFD = runtime.hasOpenHandleFast(under: c.path)
                 let hasActiveWAL = (c.category == "browser" || c.category == "apps")
@@ -1520,7 +1634,8 @@ extension CleanCore {
                     isMountedImage: isMounted,
                     canQuitAndClean: !isPortableApp && (c.bundlePath != nil || (c.appId?.contains(".") == true)),
                     score: 0,
-                    skipReason: skipReason
+                    skipReason: skipReason,
+                    appIcon: Self.cachedAppIconIfPresent(forBundlePath: c.bundlePath)
                 )
                 if item.category == "downloads" && isMounted {
                     item.detail = "⚠ 当前已挂载，请先在访达推出该磁盘映像"
@@ -1528,6 +1643,41 @@ extension CleanCore {
                 finalItems.append(item)
                 if !res.topLevelChildren.isEmpty {
                     topChildrenCache[c.id] = res.topLevelChildren
+                }
+            }
+
+            // 5b. 运行 6.17 插件化编排器（Telegram / Adobe / CoreSimulator / JetBrains / Deep Chromium / Git），并按实路径优先级去重
+            let homeReal = URL(fileURLWithPath: home).resolvingSymlinksInPath().path
+            let userLibReal = URL(fileURLWithPath: userLib).resolvingSymlinksInPath().path
+            let execCtx = ScanExecutionContext(
+                homeReal: homeReal,
+                userLibReal: userLibReal,
+                installedApps: installedApps,
+                runtime: runtime,
+                legacyRuntime: legacyRuntime,
+                brewSnapshot: brewSnapshot,
+                includeDownloads: includeDownloads,
+                workspaceRoots: workspaceRoots,
+                token: token
+            )
+            let pluginTargets = CleanScanOrchestrator.shared.discoverAndEvaluatePlugins(
+                context: execCtx,
+                enabledPluginIds: enabledPlugins,
+                skipFilesystemPlugins: true
+            )
+            if !pluginTargets.isEmpty {
+                let pluginGuard = PathDeduplicationGuard()
+                for pt in pluginTargets {
+                    _ = pluginGuard.tryClaim(pt.canonicalPath)
+                }
+                finalItems = finalItems.filter { it in
+                    it.path.isEmpty || pluginGuard.tryClaim(it.path)
+                }
+                for pt in pluginTargets {
+                    finalItems.append(pt.item)
+                    if !pt.topLevelChildren.isEmpty {
+                        topChildrenCache[pt.item.id] = pt.topLevelChildren
+                    }
                 }
             }
 
@@ -1546,6 +1696,9 @@ extension CleanCore {
                 return
             }
 
+            self.stateQueue.sync {
+                self.lastBundlePathByAppId = bundlePathsByAppId
+            }
             self.commitScanSnapshot(items: finalItems, bundlePathsById: bundlePathsById)
 
             let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
@@ -1615,251 +1768,51 @@ extension CleanCore {
         home: String,
         userLib: String,
         installedApps: InstalledAppIndex,
-        includeDownloads: Bool
+        includeDownloads: Bool,
+        workspaceRoots: [String],
+        enabledPlugins: Set<String>?,
+        token: ScanCancellationToken
     ) -> [ScanCandidate] {
-        let fm = FileManager.default
-        let guarder = CleanSafetyGuard.shared
-        var list: [ScanCandidate] = []
-        var seen = Set<String>()
-
-        func appendIfValid(_ c: ScanCandidate) {
-            let std = URL(fileURLWithPath: c.path).standardizedFileURL.path
-            let key = std.lowercased()
-            guard !seen.contains(key), fm.fileExists(atPath: std), guarder.isSafeCleanPath(std) else { return }
-            seen.insert(key)
-            list.append(ScanCandidate(
-                id: c.id, category: c.category, name: c.name, detail: c.detail, path: std,
-                tier: c.tier, cleanKind: c.cleanKind, cooldown: c.cooldown,
-                appId: c.appId, appName: c.appName, displayGroup: c.displayGroup,
-                bundlePath: c.bundlePath, extraProcs: c.extraProcs, minSize: c.minSize, subType: c.subType
-            ))
+        let homeReal = URL(fileURLWithPath: home).resolvingSymlinksInPath().path
+        let userLibReal = URL(fileURLWithPath: userLib).resolvingSymlinksInPath().path
+        let placeholderFastRt = FastRuntimeActivitySnapshot(
+            runningBundleIds: [], runningExecPaths: [], openVnodePaths: [],
+            activeAncestorDirs: [], mountedImagePaths: [], spotlightHealthy: true
+        )
+        let execCtx = ScanExecutionContext(
+            homeReal: homeReal,
+            userLibReal: userLibReal,
+            installedApps: installedApps,
+            runtime: placeholderFastRt,
+            legacyRuntime: placeholderFastRt.toLegacySnapshot(),
+            brewSnapshot: nil,
+            includeDownloads: includeDownloads,
+            workspaceRoots: workspaceRoots,
+            token: token
+        )
+        let specs = CleanScanOrchestrator.shared.collectFilesystemSpecs(
+            context: execCtx,
+            enabledPluginIds: enabledPlugins
+        )
+        return specs.map { spec in
+            ScanCandidate(
+                id: spec.id,
+                category: spec.category,
+                name: spec.name,
+                detail: spec.detail,
+                path: URL(fileURLWithPath: spec.path).standardizedFileURL.path,
+                tier: spec.tier,
+                cleanKind: spec.cleanKind,
+                cooldown: spec.cooldown,
+                appId: spec.appId,
+                appName: spec.appName,
+                displayGroup: spec.displayGroup,
+                bundlePath: spec.bundlePath,
+                extraProcs: spec.extraProcs,
+                minSize: spec.minSize,
+                subType: spec.subType
+            )
         }
-
-        // 1. 主流非 Safari 浏览器纯 HTTP 缓存
-        for spec in CleanSafetyGuard.tier0BrowserSpecs {
-            let idInfo = guarder.resolveAppIdentity(for: spec.appId, installed: installedApps)
-            appendIfValid(ScanCandidate(
-                id: spec.id, category: "browser", name: spec.name,
-                detail: "仅清理过期网页与图片缓存叶文件，保留目录骨架、书签、密码与登录态",
-                path: "\(userLib)/\(spec.relPath)", tier: 0, cleanKind: "skeleton-leaf-clean",
-                cooldown: Self.tier0CacheCooldown, appId: spec.appId, appName: spec.appName,
-                displayGroup: nil, bundlePath: idInfo.bundlePath, extraProcs: [], minSize: 1, subType: ""
-            ))
-        }
-
-        // 2. 微信 / 企业微信高敏感数据（Tier 2，严格叶目录去重，消除父子目录重叠双算）
-        collectWeChatAndWeComLeafData(userLib: userLib) { id, appId, appName, name, detail, path in
-            let idInfo = guarder.resolveAppIdentity(for: appId, installed: installedApps)
-            appendIfValid(ScanCandidate(
-                id: id, category: "apps", name: name, detail: detail, path: path,
-                tier: 2, cleanKind: "skeleton-leaf-clean", cooldown: 0,
-                appId: appId, appName: appName, displayGroup: nil,
-                bundlePath: idInfo.bundlePath, extraProcs: [], minSize: 256 * 1024, subType: ""
-            ))
-        }
-
-        // 3. Application Support 严格分级目录
-        let appSupRoot = "\(userLib)/Application Support"
-        if let folders = try? fm.contentsOfDirectory(atPath: appSupRoot) {
-            for folder in folders where !guarder.isHardBlacklistedName(folder) {
-                let folderPath = (appSupRoot as NSString).appendingPathComponent(folder)
-                let identity = guarder.resolveAppIdentity(for: folder, installed: installedApps)
-                for sub in CleanSafetyGuard.tier0ElectronCacheSubdirs {
-                    appendIfValid(ScanCandidate(
-                        id: "app:appsup:t0:\(folder):\(sub)", category: "apps",
-                        name: "\(identity.appName) \(sub)",
-                        detail: "纯可再生渲染/字节码缓存，仅清理过期叶文件并保留目录骨架 (\(folder)/\(sub))",
-                        path: (folderPath as NSString).appendingPathComponent(sub),
-                        tier: identity.matchedInstalled ? 0 : 1, cleanKind: "skeleton-leaf-clean",
-                        cooldown: Self.tier0CacheCooldown, appId: identity.appId, appName: identity.appName,
-                        displayGroup: nil, bundlePath: identity.bundlePath, extraProcs: [], minSize: 256 * 1024, subType: ""
-                    ))
-                }
-                for sub in CleanSafetyGuard.tier1AppSupportSubdirs {
-                    let extra: Set<String> = sub.hasPrefix("Crashpad") ? ["crashpad_handler", "chrome_crashpad_handler"] : []
-                    appendIfValid(ScanCandidate(
-                        id: "app:appsup:t1:\(folder):\(sub)", category: "apps",
-                        name: "\(identity.appName) \(sub)",
-                        detail: "仅清理超过 14 天的历史叶文件，永久保留目录骨架 (\(folder)/\(sub))",
-                        path: (folderPath as NSString).appendingPathComponent(sub),
-                        tier: 1, cleanKind: "skeleton-leaf-clean", cooldown: Self.tier1LogCooldown,
-                        appId: identity.appId, appName: identity.appName, displayGroup: nil,
-                        bundlePath: identity.bundlePath, extraProcs: extra, minSize: 256 * 1024, subType: ""
-                    ))
-                }
-                for sub in CleanSafetyGuard.tier2SensitiveAppSupportSubdirs {
-                    appendIfValid(ScanCandidate(
-                        id: "app:appsup:t2:\(folder):\(sub)", category: "apps",
-                        name: "\(identity.appName) \(sub)（含网页状态）",
-                        detail: "⚠ 可能包含内嵌登录态或离线存储，清理后需重新登录 (\(folder)/\(sub))",
-                        path: (folderPath as NSString).appendingPathComponent(sub),
-                        tier: 2, cleanKind: "skeleton-leaf-clean", cooldown: 0,
-                        appId: identity.appId, appName: identity.appName, displayGroup: nil,
-                        bundlePath: identity.bundlePath, extraProcs: [], minSize: 512 * 1024, subType: ""
-                    ))
-                }
-            }
-        }
-
-        // 4. ~/Library/Caches（排除 Homebrew / pip / Google 外壳 / Tier 3 黑名单）
-        seen.insert(URL(fileURLWithPath: BrewCore.shared.cacheDir).standardizedFileURL.path.lowercased())
-        seen.insert("\(userLib)/Caches/google".lowercased())
-        seen.insert("\(userLib)/Caches/pip".lowercased())
-        let cachesRoot = "\(userLib)/Caches"
-        if let entries = try? fm.contentsOfDirectory(atPath: cachesRoot) {
-            for entry in entries where !guarder.isHardBlacklistedName(entry) {
-                let identity = guarder.resolveAppIdentity(for: entry, installed: installedApps)
-                let isHighCost = guarder.isHighCostDevCache(entry)
-                let looksReverseDNS = entry.contains(".") && !entry.hasPrefix(".")
-                let orphanCandidate = looksReverseDNS && !identity.matchedInstalled
-                    && !installedApps.allBundleIds.contains(entry.lowercased()) && !isHighCost
-                appendIfValid(ScanCandidate(
-                    id: "app:cache:\(entry)", category: "apps",
-                    name: orphanCandidate ? "\(identity.appName) 孤儿缓存" : "\(identity.appName) 本地缓存",
-                    detail: orphanCandidate ? "已卸载应用遗留的孤儿缓存 (~/Library/Caches/\(entry))" : "第三方应用本地缓存 (~/Library/Caches/\(entry))",
-                    path: (cachesRoot as NSString).appendingPathComponent(entry),
-                    tier: orphanCandidate ? 0 : 1, cleanKind: "skeleton-leaf-clean",
-                    cooldown: Self.tier0CacheCooldown, appId: identity.appId, appName: identity.appName,
-                    displayGroup: nil, bundlePath: identity.bundlePath, extraProcs: [], minSize: 256 * 1024, subType: ""
-                ))
-            }
-        }
-
-        // 4b. ~/Library/Containers/<bundleId>/Data/Library/Caches 与 Data/tmp → Tier 1
-        let containersRoot = "\(userLib)/Containers"
-        if let containers = try? fm.contentsOfDirectory(atPath: containersRoot) {
-            for bid in containers where !guarder.isHardBlacklistedName(bid) {
-                let identity = guarder.resolveAppIdentity(for: bid, installed: installedApps)
-                let base = (containersRoot as NSString).appendingPathComponent(bid)
-                appendIfValid(ScanCandidate(
-                    id: "app:container-cache:\(bid)", category: "apps",
-                    name: "\(identity.appName) 沙盒缓存",
-                    detail: "仅清理沙盒 Caches 内部过期叶文件，保留 containermanagerd 目录骨架",
-                    path: "\(base)/Data/Library/Caches",
-                    tier: 1, cleanKind: "skeleton-leaf-clean", cooldown: Self.tier0CacheCooldown,
-                    appId: identity.appId, appName: identity.appName, displayGroup: nil,
-                    bundlePath: identity.bundlePath, extraProcs: [], minSize: 256 * 1024, subType: ""
-                ))
-                appendIfValid(ScanCandidate(
-                    id: "app:container-tmp:\(bid)", category: "apps",
-                    name: "\(identity.appName) 沙盒临时文件",
-                    detail: "仅清理过期普通临时文件，自动跳过活跃 Socket 与单实例锁文件",
-                    path: "\(base)/Data/tmp",
-                    tier: 1, cleanKind: "skeleton-leaf-clean", cooldown: Self.tier0CacheCooldown,
-                    appId: identity.appId, appName: identity.appName, displayGroup: nil,
-                    bundlePath: identity.bundlePath, extraProcs: [], minSize: 256 * 1024, subType: ""
-                ))
-            }
-        }
-
-        // 4c. ~/Library/WebKit/<bundleId> → Tier 2
-        let webkitRoot = "\(userLib)/WebKit"
-        if let entries = try? fm.contentsOfDirectory(atPath: webkitRoot) {
-            for entry in entries where !guarder.isHardBlacklistedName(entry) {
-                let identity = guarder.resolveAppIdentity(for: entry, installed: installedApps)
-                appendIfValid(ScanCandidate(
-                    id: "app:webkit:\(entry)", category: "apps",
-                    name: "\(identity.appName) WebKit 站点数据",
-                    detail: "⚠ 包含 WKWebView LocalStorage、IndexedDB 与登录态，删除可能导致账号退出",
-                    path: (webkitRoot as NSString).appendingPathComponent(entry),
-                    tier: 2, cleanKind: "skeleton-leaf-clean", cooldown: 0,
-                    appId: identity.appId, appName: identity.appName, displayGroup: nil,
-                    bundlePath: identity.bundlePath, extraProcs: [], minSize: 256 * 1024, subType: ""
-                ))
-            }
-        }
-
-        // 4d. ~/Library/Saved Application State/<bundleId>.savedState → Tier 1
-        let savedStateRoot = "\(userLib)/Saved Application State"
-        if let entries = try? fm.contentsOfDirectory(atPath: savedStateRoot) {
-            for entry in entries where entry.hasSuffix(".savedState") {
-                let rawBid = String(entry.dropLast(".savedState".count))
-                guard !guarder.isHardBlacklistedName(rawBid) else { continue }
-                let identity = guarder.resolveAppIdentity(for: rawBid, installed: installedApps)
-                appendIfValid(ScanCandidate(
-                    id: "app:savedstate:\(rawBid)", category: "apps",
-                    name: "\(identity.appName) 窗口恢复状态",
-                    detail: "清除后应用下次打开不会恢复上次的标签页与窗口位置（需按需手动勾选）",
-                    path: (savedStateRoot as NSString).appendingPathComponent(entry),
-                    tier: 1, cleanKind: "skeleton-leaf-clean", cooldown: Self.tier0CacheCooldown,
-                    appId: identity.appId, appName: identity.appName, displayGroup: nil,
-                    bundlePath: identity.bundlePath, extraProcs: [], minSize: 100 * 1024, subType: ""
-                ))
-            }
-        }
-
-        // 5. Xcode DerivedData（按项目展开）与 pip
-        let derivedRoot = "\(userLib)/Developer/Xcode/DerivedData"
-        if let projects = try? fm.contentsOfDirectory(atPath: derivedRoot) {
-            for proj in projects where !proj.hasPrefix(".") && proj != "ModuleCache.noindex" {
-                appendIfValid(ScanCandidate(
-                    id: "sys:xcode-derived:\(proj)", category: "system",
-                    name: "Xcode 编译缓存 · \(proj)",
-                    detail: "按项目清理可再生构建产物（含 SourcePackages 依赖检出）",
-                    path: (derivedRoot as NSString).appendingPathComponent(proj),
-                    tier: 1, cleanKind: "skeleton-leaf-clean", cooldown: Self.tier0CacheCooldown,
-                    appId: "com.apple.dt.Xcode", appName: "Xcode", displayGroup: "Xcode 编译缓存 (DerivedData)",
-                    bundlePath: nil, extraProcs: ["xcode", "xcodebuild", "sourcekitservice", "swift-frontend", "clang"],
-                    minSize: 1024 * 1024, subType: ""
-                ))
-            }
-        }
-        appendIfValid(ScanCandidate(
-            id: "sys:pip", category: "system", name: "pip 下载缓存",
-            detail: "Python pip 安装包本地缓存", path: "\(userLib)/Caches/pip",
-            tier: 1, cleanKind: "skeleton-leaf-clean", cooldown: Self.tier0CacheCooldown,
-            appId: "dev:pip", appName: "Python pip", displayGroup: nil, bundlePath: nil,
-            extraProcs: ["pip", "pip3", "python", "python3"], minSize: 1024 * 1024, subType: ""
-        ))
-
-        // 5b. ~/Library/Logs（Tier 1，按应用展开，排除 BrewManager 自身与 com.apple.*）
-        let logsRoot = "\(userLib)/Logs"
-        if let logEntries = try? fm.contentsOfDirectory(atPath: logsRoot) {
-            for entry in logEntries where !guarder.isHardBlacklistedName(entry) {
-                let full = (logsRoot as NSString).appendingPathComponent(entry)
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: full, isDirectory: &isDir), !guarder.isDangerousFileObject(full) else { continue }
-                let identity = guarder.resolveAppIdentity(for: entry, installed: installedApps)
-                let label = identity.appName.lowercased() == entry.lowercased()
-                    ? "\(entry) 历史日志"
-                    : "\(identity.appName) (\(entry)) 历史日志"
-                appendIfValid(ScanCandidate(
-                    id: "sys:log:\(entry)", category: "system", name: label,
-                    detail: isDir.boolValue
-                        ? "仅清理超过 14 天的历史日志叶文件，永久保留目录骨架 (~/Library/Logs/\(entry))"
-                        : "运行日志文件 (~/Library/Logs/\(entry))",
-                    path: full, tier: 1,
-                    cleanKind: isDir.boolValue ? "skeleton-leaf-clean" : "trash-file",
-                    cooldown: Self.tier1LogCooldown, appId: identity.appId, appName: identity.appName,
-                    displayGroup: "用户应用运行日志 (~/Library/Logs)", bundlePath: identity.bundlePath,
-                    extraProcs: [], minSize: 100 * 1024, subType: ""
-                ))
-            }
-        }
-
-        // 6. ~/Downloads 仅当显式开启 includeDownloads 时扫描，避免意外触发 macOS TCC 权限弹窗
-        if includeDownloads {
-            let dlDir = "\(home)/Downloads"
-            if let dlEntries = try? fm.contentsOfDirectory(atPath: dlDir) {
-                for entry in dlEntries where !entry.hasPrefix(".") {
-                    let full = (dlDir as NSString).appendingPathComponent(entry)
-                    var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: full, isDirectory: &isDir), !guarder.isDangerousFileObject(full) else { continue }
-                    let ext = (entry as NSString).pathExtension.lowercased()
-                    let (subType, kindLabel) = Self.classifyDownloadSubType(entry: entry, isDir: isDir.boolValue)
-                    appendIfValid(ScanCandidate(
-                        id: "dl:\(entry)", category: "downloads", name: entry,
-                        detail: "下载文件夹 · \(kindLabel)（个人文件，绝不自动推荐）", path: full,
-                        tier: 2, cleanKind: isDir.boolValue ? "trash-dir" : "trash-file",
-                        cooldown: 0, appId: nil, appName: (ext == "app") ? entry : nil, displayGroup: nil,
-                        bundlePath: (ext == "app") ? full : nil,
-                        extraProcs: [], minSize: 1, subType: subType
-                    ))
-                }
-            }
-        }
-
-        return list
     }
 
     private func buildBrewItemsConcurrent(brewSnapshot: ScanSnapshot?, token: ScanCancellationToken) -> ([CleanCategoryItem], [String]) {
@@ -1935,5 +1888,44 @@ extension CleanCore {
             ))
         }
         return (items, preview.skippedFormulae)
+    }
+
+    /// 精细化扫描 ~/Library/Caches/JetBrains/<IDE+Version> 下的安全缓存子目录，
+    /// 绝不将整个 JetBrains 或 PyCharm 目录（含 LocalHistory、projects 等）作为整体清理。
+    private func collectJetBrainsCaches(
+        userLib: String,
+        installedApps: InstalledAppIndex,
+        emit: (ScanCandidate) -> Void
+    ) {
+        let jbRoot = "\(userLib)/Caches/JetBrains"
+        guard let ideDirs = try? fm.contentsOfDirectory(atPath: jbRoot) else { return }
+        for ideDir in ideDirs where !ideDir.hasPrefix(".") && !guarder.isHardBlacklistedName(ideDir) {
+            let idePath = (jbRoot as NSString).appendingPathComponent(ideDir)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: idePath, isDirectory: &isDir), isDir.boolValue else { continue }
+            let identity = guarder.resolveJetBrainsIDEIdentity(dirName: ideDir, installed: installedApps)
+            for spec in CleanSafetyGuard.jetbrainsSafeCacheSubdirs {
+                let subPath = (idePath as NSString).appendingPathComponent(spec.subdir)
+                var subIsDir: ObjCBool = false
+                guard fm.fileExists(atPath: subPath, isDirectory: &subIsDir), subIsDir.boolValue else { continue }
+                emit(ScanCandidate(
+                    id: "app:jetbrains:\(ideDir):\(spec.subdir)",
+                    category: "apps",
+                    name: "\(identity.appName) \(spec.label) (\(ideDir))",
+                    detail: "\(spec.detail) (~/Library/Caches/JetBrains/\(ideDir)/\(spec.subdir))",
+                    path: subPath,
+                    tier: spec.tier,
+                    cleanKind: "skeleton-leaf-clean",
+                    cooldown: spec.tier == 2 ? 0 : Self.tier0CacheCooldown,
+                    appId: identity.appId,
+                    appName: identity.appName,
+                    displayGroup: nil,
+                    bundlePath: identity.bundlePath,
+                    extraProcs: [],
+                    minSize: 256 * 1024,
+                    subType: ""
+                ))
+            }
+        }
     }
 }

@@ -12,7 +12,7 @@
     pip: { envs: [], current: null, packages: [], loaded: false, checking: false, sort: { key: 'size', dir: 'desc' } },
     npm: { overview: null, data: [], loaded: false, tab: 'npx', npxSort: { key: 'size', dir: 'desc' }, dataSort: { key: 'size', dir: 'desc' } },
     apps: { list: [], loaded: false, checking: false, hasMas: false, sort: { key: 'size', dir: 'desc' } },
-    clean: { items: [], selected: new Set(), expanded: new Set(), appExpanded: new Set(), children: {}, childSelected: {}, cat: 'all', dlType: 'all', storageMode: 'quarantine', loaded: false, sort: { key: 'size', dir: 'desc' }, brewSkipped: [] },
+    clean: { items: [], selected: new Set(), expanded: new Set(), appExpanded: new Set(), children: {}, childSelected: {}, cat: 'all', dlType: 'all', storageMode: 'quarantine', loaded: false, sort: { key: 'size', dir: 'desc' }, brewSkipped: [], git: { repos: [], selected: new Set(), range: 'all', loaded: false, defaultFolders: [], customFolders: [], totalGitSize: 0, scanDurationMs: 0 } },
     docker: { overview: null, loaded: false, tab: 'images', imgSort: { key: 'size', dir: 'desc' }, ctrSort: { key: 'size', dir: 'desc' }, volSort: { key: 'size', dir: 'desc' } },
     filter: 'all',
     query: '',
@@ -285,11 +285,17 @@
     const { force = false, animateRemove = false } = opts;
     const targetList = state.view === 'cluster' ? $('#cluster-grid') : $('#table-body');
     const isInitial = !state.packages.length;
-    setListLoading(targetList, true, isInitial ? '正在读取 Homebrew 数据…' : '正在刷新软件列表…');
-    setStatus(isInitial ? '正在读取 Homebrew 数据…' : '正在同步软件列表…', 'busy');
-
-    try {
-      const data = await call('scan', { force }, (ev) => {
+    await runProgressiveStream({
+      action: 'scan',
+      args: { force },
+      body: targetList,
+      isScanning: () => false,
+      setScanning: () => {},
+      showLoading: true,
+      loadingText: isInitial ? '正在读取 Homebrew 数据…' : '正在刷新软件列表…',
+      busyStatus: isInitial ? '正在读取 Homebrew 数据…' : '正在同步软件列表…',
+      failLabel: '读取 Homebrew 失败',
+      onEvent: (ev) => {
         if (ev && ev.phase === 'skeleton' && Array.isArray(ev.packages)) {
           state.packages = ev.packages;
           state.clusters = ev.clusters || [];
@@ -297,23 +303,22 @@
           renderAll({ animateRemove });
           setStatus(`已加载本地骨架（${state.packages.length} 个），正在同步 Homebrew 元数据…`, 'busy');
         }
-      });
-      state.packages = data.packages || [];
-      state.clusters = data.clusters || [];
-      state.overview = data.overview || {};
-      state.selected.clear();
-      renderAll({ animateRemove });
+      },
+      onComplete: async (data) => {
+        state.packages = data.packages || [];
+        state.clusters = data.clusters || [];
+        state.overview = data.overview || {};
+        state.selected.clear();
+        renderAll({ animateRemove });
 
-      const needsSize = force || state.packages.some((p) => p.size == null || p.size < 0);
-      if (needsSize) {
-        setStatus('扫描完成，正在统计磁盘占用…', 'busy');
-        await computeSizes({ force });
-      } else {
-        setStatus(`已就绪 · ${state.packages.length} 个软件包 · ${state.overview.brewVersion || 'Homebrew'}`, 'ok');
+        const needsSize = force || state.packages.some((p) => p.size == null || p.size < 0);
+        if (needsSize) {
+          await computeSizes({ force });
+        } else {
+          setStatus(`已就绪 · ${state.packages.length} 个软件包 · ${state.overview.brewVersion || 'Homebrew'}`, 'ok');
+        }
       }
-    } finally {
-      setListLoading(targetList, false);
-    }
+    });
   }
 
   async function computeSizes(opts = {}) {
@@ -322,39 +327,48 @@
     $('#size-progress-fill').style.width = '0%';
     $('#size-progress-text').textContent = '统计占用…';
     try {
-      const data = await call('computeSizes', { force }, (payload) => {
-        if (!payload) return;
-        if (payload.partialSizes) {
-          for (const pkg of state.packages) {
-            if (payload.partialSizes[pkg.name] != null) pkg.size = payload.partialSizes[pkg.name];
-            if (payload.partialMethods && payload.partialMethods[pkg.name] != null) {
-              pkg.sizeMethod = payload.partialMethods[pkg.name];
+      await runProgressiveStream({
+        action: 'computeSizes',
+        args: { force },
+        body: $('#table-body'),
+        isScanning: () => Boolean(state.sizing),
+        setScanning: (v) => { state.sizing = v; },
+        cancelAction: 'cancelBrewSizes',
+        showLoading: false,
+        busyStatus: '扫描完成，正在统计磁盘占用…',
+        failLabel: '统计占用失败',
+        onEvent: (payload) => {
+          if (payload.partialSizes) {
+            for (const pkg of state.packages) {
+              if (payload.partialSizes[pkg.name] != null) pkg.size = payload.partialSizes[pkg.name];
+              if (payload.partialMethods && payload.partialMethods[pkg.name] != null) {
+                pkg.sizeMethod = payload.partialMethods[pkg.name];
+              }
             }
           }
-        }
-        if (Array.isArray(payload.clusters)) {
-          state.clusters = payload.clusters;
-        }
-        if (payload.done) {
-          const pct = Math.round((payload.done / payload.total) * 100);
-          $('#size-progress-fill').style.width = `${pct}%`;
-          $('#size-progress-text').textContent = `${payload.done}/${payload.total}`;
+          if (Array.isArray(payload.clusters)) {
+            state.clusters = payload.clusters;
+          }
+          if (payload.done) {
+            const pct = Math.round((payload.done / payload.total) * 100);
+            $('#size-progress-fill').style.width = `${pct}%`;
+            $('#size-progress-text').textContent = `${payload.done}/${payload.total}`;
+            renderAll();
+          }
+        },
+        onComplete: (data) => {
+          if (data.sizes) {
+            for (const pkg of state.packages) {
+              if (data.sizes[pkg.name] != null) pkg.size = data.sizes[pkg.name];
+              if (data.methods && data.methods[pkg.name] != null) pkg.sizeMethod = data.methods[pkg.name];
+            }
+          }
+          state.clusters = data.clusters || state.clusters;
+          state.overview = data.overview || state.overview;
           renderAll();
+          setStatus(`已就绪 · ${state.packages.length} 个软件包 · ${state.overview.brewVersion || 'Homebrew'}`, 'ok');
         }
       });
-      if (data && data.cancelled) return;
-      if (data.sizes) {
-        for (const pkg of state.packages) {
-          if (data.sizes[pkg.name] != null) pkg.size = data.sizes[pkg.name];
-          if (data.methods && data.methods[pkg.name] != null) pkg.sizeMethod = data.methods[pkg.name];
-        }
-      }
-      state.clusters = data.clusters || state.clusters;
-      state.overview = data.overview || state.overview;
-      renderAll();
-      setStatus(`已就绪 · ${state.packages.length} 个软件包 · ${state.overview.brewVersion || 'Homebrew'}`, 'ok');
-    } catch (err) {
-      setStatus(`统计占用失败：${err.message}`, 'error');
     } finally {
       setTimeout(() => { $('#size-progress').hidden = true; }, 600);
     }
@@ -1135,31 +1149,38 @@
     if (switchEnv) {
       body.innerHTML = '';
     }
-    setListLoading(body, true, switchEnv || !state.pip.packages.length ? '正在读取 pip 包…' : '正在刷新包列表…');
-    try {
-      const prevOutdated = new Map(
-        switchEnv ? [] : state.pip.packages.filter((p) => p.outdated).map((p) => [p.name.toLowerCase(), p])
-      );
-      const data = await call('pipPackages', { id: env.id });
-      const next = data.packages || [];
-      for (const p of next) {
-        const prev = prevOutdated.get(p.name.toLowerCase());
-        if (prev && prev.version === p.version) {
-          p.outdated = prev.outdated;
-          p.latestVersion = prev.latestVersion;
+    const prevOutdated = new Map(
+      switchEnv ? [] : state.pip.packages.filter((p) => p.outdated).map((p) => [p.name.toLowerCase(), p])
+    );
+    await runProgressiveStream({
+      action: 'pipPackages',
+      args: { id: env.id },
+      body,
+      showLoading: true,
+      loadingText: switchEnv || !state.pip.packages.length ? '正在读取 pip 包…' : '正在刷新包列表…',
+      busyStatus: '正在读取 Python pip 包…',
+      failLabel: '读取 pip 包失败',
+      onComplete: (data) => {
+        const next = (data && data.packages) || [];
+        for (const p of next) {
+          const prev = prevOutdated.get(p.name.toLowerCase());
+          if (prev && prev.version === p.version) {
+            p.outdated = prev.outdated;
+            p.latestVersion = prev.latestVersion;
+          }
+        }
+        state.pip.packages = next;
+        renderPipTable({ animateRemove });
+        setStatus(`pip 已就绪（共 ${next.length} 个包）`, 'ok');
+      },
+      onErrorFallback: (targetBody, err) => {
+        if (!state.pip.packages.length) {
+          targetBody.innerHTML = `<div class="pip-loading">${esc(err.message)}</div>`;
+        } else {
+          toast(err.message);
         }
       }
-      state.pip.packages = next;
-      renderPipTable({ animateRemove });
-    } catch (err) {
-      if (!state.pip.packages.length) {
-        body.innerHTML = `<div class="pip-loading">${esc(err.message)}</div>`;
-      } else {
-        toast(err.message);
-      }
-    } finally {
-      setListLoading(body, false);
-    }
+    });
   }
 
   function renderPipTable(opts = {}) {
@@ -1414,29 +1435,43 @@
 
       const needSizeCount = state.apps.list.filter((a) => a.size == null || a.size < 0).length;
       if (needSizeCount > 0 || force) {
-        setStatus(`正在统计桌面应用占用…`, 'busy');
-        const sizeRes = await call('desktopAppsSizes', { force }, (payload) => {
-          if (!payload) return;
-          if (payload.partialSizes) {
-            for (const app of state.apps.list) {
-              if (payload.partialSizes[app.id] != null) app.size = payload.partialSizes[app.id];
+        await runProgressiveStream({
+          action: 'desktopAppsSizes',
+          args: { force },
+          body,
+          isScanning: () => Boolean(state.apps.sizing),
+          setScanning: (v) => { state.apps.sizing = v; },
+          cancelAction: 'cancelDesktopSizes',
+          showLoading: false,
+          busyStatus: '正在统计桌面应用占用…',
+          progressLabel: '正在统计桌面应用占用',
+          failLabel: '桌面应用体积统计失败',
+          onEvent: (payload) => {
+            if (payload.partialSizes) {
+              for (const app of state.apps.list) {
+                if (payload.partialSizes[app.id] != null) app.size = payload.partialSizes[app.id];
+              }
+              renderDesktopApps();
+            }
+            if (payload.done) {
+              setStatus(`正在统计桌面应用占用 ${payload.done}/${payload.total || state.apps.list.length}…`, 'busy');
+            }
+          },
+          onComplete: (sizeRes) => {
+            if (sizeRes && sizeRes.sizes) {
+              for (const app of state.apps.list) {
+                if (sizeRes.sizes[app.id] != null) app.size = sizeRes.sizes[app.id];
+              }
             }
             renderDesktopApps();
-          }
-          if (payload.done) {
-            setStatus(`正在统计桌面应用占用 ${payload.done}/${payload.total}…`, 'busy');
+            setStatus(`桌面应用已就绪（共 ${state.apps.list.length} 个）`, 'ok');
           }
         });
-        if (sizeRes && sizeRes.cancelled) return;
-        if (sizeRes && sizeRes.sizes) {
-          for (const app of state.apps.list) {
-            if (sizeRes.sizes[app.id] != null) app.size = sizeRes.sizes[app.id];
-          }
-        }
-        renderDesktopApps();
+      } else {
+        setStatus(`桌面应用已就绪（共 ${state.apps.list.length} 个）`, 'ok');
       }
-      setStatus(`桌面应用已就绪（共 ${state.apps.list.length} 个）`, 'ok');
     } catch (err) {
+      state.apps.sizing = false;
       if (!state.apps.list.length) {
         body.innerHTML = `<div class="pip-loading">读取失败：${esc(err.message)}</div>`;
       } else {
@@ -1715,8 +1750,12 @@
           <span class="label">删除方式</span>
           <div class="apps-mode-switch" id="apps-delete-mode">
             <label class="apps-mode-opt active">
-              <input type="radio" name="app-delete-mode" value="trash" checked>
-              <span>移至废纸篓（推荐）</span>
+              <input type="radio" name="app-delete-mode" value="quarantine" checked>
+              <span>安全隔离区（推荐 · 一键还原）</span>
+            </label>
+            <label class="apps-mode-opt">
+              <input type="radio" name="app-delete-mode" value="trash">
+              <span>移至废纸篓</span>
             </label>
             <label class="apps-mode-opt">
               <input type="radio" name="app-delete-mode" value="permanent">
@@ -1724,7 +1763,7 @@
             </label>
           </div>
         </div>
-        <div class="notice warn" id="apps-permanent-warn" style="margin-top:8px" hidden>永久删除将直接从磁盘抹除应用本体及所勾选的文件夹，不经过废纸篓且无法恢复。</div>
+        <div class="notice warn" id="apps-permanent-warn" style="margin-top:8px" hidden>永久删除将直接从磁盘抹除应用本体及所勾选的文件夹，不经过隔离区或废纸篓且无法恢复。</div>
         ${preview.isRunning ? '<div class="notice warn" style="margin-top:8px">该应用（或附属插件进程）正在运行，卸载前将先自动退出。</div>' : ''}
         ${preview.requiresAdmin ? '<div class="notice info" style="margin-top:8px">涉及管理员权限项，所有提权步骤已合并，仅需一次系统密码或触控 ID 授权。</div>' : ''}
         ${nativeHtml}
@@ -1735,11 +1774,11 @@
       actions: `
         <button class="btn ghost" id="modal-cancel">取消</button>
         ${native && native.kind === 'app' ? '<button class="btn ghost" id="modal-open-native">启动原厂卸载器</button>' : ''}
-        <button class="btn danger" id="modal-confirm">移至废纸篓并清理勾选</button>`,
+        <button class="btn danger" id="modal-confirm">移入隔离区并卸载</button>`,
     });
 
     const syncDeleteModeUI = () => {
-      const mode = document.querySelector('input[name="app-delete-mode"]:checked')?.value || 'trash';
+      const mode = document.querySelector('input[name="app-delete-mode"]:checked')?.value || 'quarantine';
       $$('#apps-delete-mode .apps-mode-opt').forEach((lbl) => {
         const input = lbl.querySelector('input');
         lbl.classList.toggle('active', !!(input && input.checked));
@@ -1748,7 +1787,9 @@
       if (warnEl) warnEl.hidden = (mode !== 'permanent');
       const confirmBtn = $('#modal-confirm');
       if (confirmBtn) {
-        confirmBtn.textContent = mode === 'permanent' ? '永久删除并清理勾选' : '移至废纸篓并清理勾选';
+        confirmBtn.textContent = mode === 'permanent'
+          ? '永久删除并清理勾选'
+          : (mode === 'trash' ? '移至废纸篓并卸载' : '移入隔离区并卸载');
       }
     };
 
@@ -1933,24 +1974,25 @@
       ? $('#docker-containers-body')
       : (state.docker.tab === 'volumes' ? $('#docker-volumes-body') : $('#docker-images-body'));
     const isInitial = !state.docker.loaded;
-    setListLoading(activeBody, true, isInitial ? '正在读取 Docker 状态与空间占用…' : '正在刷新 Docker 列表…');
-    setStatus('正在扫描 Docker 镜像、容器与构建缓存…', 'busy');
-    try {
-      const data = await call('dockerOverview');
-      state.docker.overview = data;
-      state.docker.loaded = true;
-      renderDockerView({ animateRemove });
-      if (data.running) {
-        setStatus(`Docker v${data.serverVersion} · ${data.imagesCount} 个镜像 · ${data.containersCount} 个容器`, 'ok');
-      } else {
-        setStatus(data.installed ? 'Docker 服务未运行' : '未安装 Docker', 'ok');
+    await runProgressiveStream({
+      action: 'dockerOverview',
+      args: {},
+      body: activeBody,
+      showLoading: true,
+      loadingText: isInitial ? '正在读取 Docker 状态与空间占用…' : '正在刷新 Docker 列表…',
+      busyStatus: '正在扫描 Docker 镜像、容器与构建缓存…',
+      failLabel: '读取 Docker 失败',
+      onComplete: (data) => {
+        state.docker.overview = data;
+        state.docker.loaded = true;
+        renderDockerView({ animateRemove });
+        if (data.running) {
+          setStatus(`Docker v${data.serverVersion} · ${data.imagesCount} 个镜像 · ${data.containersCount} 个容器`, 'ok');
+        } else {
+          setStatus(data.installed ? 'Docker 服务未运行' : '未安装 Docker', 'ok');
+        }
       }
-    } catch (err) {
-      toast(`读取 Docker 失败：${err.message}`);
-      setStatus('Docker 读取失败', 'error');
-    } finally {
-      setListLoading(activeBody, false);
-    }
+    });
   }
 
   function renderDockerView(opts = {}) {
@@ -2177,25 +2219,31 @@
     const dataBody = $('#npm-data-body');
     const activeBody = state.npm.tab === 'data' ? dataBody : npxBody;
     const isInitial = !state.npm.loaded;
-    setListLoading(activeBody, true, isInitial ? '正在扫描 npm 缓存…' : '正在刷新缓存列表…');
-    try {
-      const data = await call('npmOverview');
-      state.npm.overview = data;
-      state.npm.loaded = true;
-      renderNpmOverview({ animateRemove });
-
-      const gitnexus = await call('npmGitnexusData');
-      state.npm.data = gitnexus || [];
-      renderNpmData({ animateRemove });
-    } catch (err) {
-      if (!state.npm.loaded) {
-        npxBody.innerHTML = `<div class="pip-loading">${esc(err.message)}</div>`;
-      } else {
-        toast(err.message);
+    await runProgressiveStream({
+      action: 'npmOverview',
+      args: {},
+      body: activeBody,
+      showLoading: true,
+      loadingText: isInitial ? '正在扫描 npm 缓存…' : '正在刷新缓存列表…',
+      busyStatus: '正在扫描 npm / npx 缓存…',
+      failLabel: '读取 npm 失败',
+      onComplete: async (data) => {
+        state.npm.overview = data;
+        state.npm.loaded = true;
+        renderNpmOverview({ animateRemove });
+        const gitnexus = await call('npmGitnexusData');
+        state.npm.data = gitnexus || [];
+        renderNpmData({ animateRemove });
+        setStatus(`npm 缓存已就绪（${(data.npxEntries || []).length} 个 npx 缓存）`, 'ok');
+      },
+      onErrorFallback: (targetBody, err) => {
+        if (!state.npm.loaded) {
+          targetBody.innerHTML = `<div class="pip-loading">${esc(err.message)}</div>`;
+        } else {
+          toast(err.message);
+        }
       }
-    } finally {
-      setListLoading(activeBody, false);
-    }
+    });
   }
 
   function renderNpmOverview(opts = {}) {
@@ -2487,86 +2535,274 @@
     switch (cat) {
       case 'brew': return 'Homebrew';
       case 'apps':
+      case 'browser':
       case 'social': return '应用缓存';
-      case 'browser': return '浏览器缓存';
       case 'system': return '系统与开发';
       case 'downloads': return '下载文件夹';
       default: return cat;
     }
   }
 
-  async function loadCleanScan(opts = {}) {
-    const { animateRemove = false, includeDownloads = false } = opts;
-    const wantDownloads = Boolean(includeDownloads || state.clean.cat === 'downloads' || state.clean.downloadsIncluded);
-    if (state.clean.scanning) {
-      call('cleanCancelScan').catch(() => {});
+  // 全应用顶层通用流式扫描组件：统一处理前序取消、代际防脏覆盖、骨架首屏、增量进度推送与状态收尾
+  async function runProgressiveStream({
+    action,
+    args = {},
+    body,
+    isScanning = () => false,
+    setScanning = () => {},
+    cancelAction = null,
+    showLoading = true,
+    loadingText = '正在扫描…',
+    busyStatus = '正在扫描…',
+    progressLabel = '正在并发计量',
+    failLabel = '扫描失败',
+    onEvent,
+    onSkeleton,
+    onProgress,
+    onComplete,
+    onErrorFallback
+  }) {
+    const targetBody = body || $('#clean-table-body');
+    if (cancelAction && isScanning()) {
+      call(cancelAction).catch(() => {});
     }
-    state.clean.scanning = true;
-    const body = $('#clean-table-body');
-    const isInitial = !state.clean.loaded;
-    setListLoading(body, true, isInitial ? '正在扫描所有应用、浏览器与系统缓存…' : '正在刷新垃圾清理列表…');
-    setStatus('正在扫描可清理缓存与孤立依赖…', 'busy');
+    setScanning(true);
+    if (showLoading) {
+      setListLoading(targetBody, true, loadingText);
+    }
+    if (busyStatus) setStatus(busyStatus, 'busy');
     try {
       let streamGen = 0;
-      const data = await call('cleanScan', { includeDownloads: wantDownloads }, (ev) => {
+      const data = await call(action, args, (ev) => {
         if (!ev || typeof ev !== 'object') return;
         if (ev.generation && ev.generation < streamGen) return;
         if (ev.generation) streamGen = ev.generation;
-        if (ev.phase === 'skeleton' && Array.isArray(ev.skeletonItems)) {
-          state.clean.items = ev.skeletonItems;
-          state.clean.loaded = true;
-          setListLoading(body, false);
+        if (onEvent) {
+          onEvent(ev);
+          return;
+        }
+        if (ev.phase === 'skeleton') {
+          setListLoading(targetBody, false);
+          onSkeleton && onSkeleton(ev);
           renderCleanView();
-          setStatus(`发现 ${ev.total || ev.skeletonItems.length} 项候选，正在并发计量…`, 'busy');
+          setStatus(`发现 ${ev.total || 0} 项候选，${progressLabel}…`, 'busy');
         } else if (ev.phase === 'progress') {
-          setStatus(`正在并发计量 (${ev.done || 0}/${ev.total || 0})…`, 'busy');
+          const changed = onProgress ? onProgress(ev) : false;
+          if (changed) renderCleanView();
+          setStatus(`${progressLabel} (${ev.done || 0}/${ev.total || 0})…`, 'busy');
         }
       });
-      if (data && data.cancelled) {
-        return;
-      }
-      const items = data.items || [];
-      state.clean.items = items;
-      state.clean.brewSkipped = data.brewSkipped || [];
-      state.clean.downloadsIncluded = Boolean(data.downloadsIncluded);
-      state.clean.diagnostics = {
-        permissionDeniedCount: data.permissionDeniedCount || 0,
-        permissionDeniedPaths: data.permissionDeniedPaths || [],
-        datalessFileCount: data.datalessFileCount || 0,
-        sharedCloneBytes: data.sharedCloneBytes || 0,
-        scanDurationMs: data.scanDurationMs || 0
-      };
-      state.clean.loaded = true;
-      state.clean.selected.clear();
-      state.clean.expanded.clear();
-      state.clean.appExpanded.clear();
-      state.clean.children = {};
-      state.clean.childSelected = {};
-      renderCleanView({ animateRemove });
-      const d = state.clean.diagnostics;
-      const diagParts = [];
-      if (d.scanDurationMs > 0) diagParts.push(`${d.scanDurationMs}ms`);
-      if (d.permissionDeniedCount > 0) diagParts.push(`${d.permissionDeniedCount} 个受限目录已跳过`);
-      if (d.datalessFileCount > 0) diagParts.push(`${d.datalessFileCount} 个云占位符(0B)`);
-      if (d.sharedCloneBytes > 0) diagParts.push(`含 APFS 共享克隆 ${fmtBytes(d.sharedCloneBytes)}`);
-      const diagSuffix = diagParts.length ? ` · ${diagParts.join(' · ')}` : '';
-      const statusEl = $('#status-text');
-      if (statusEl) {
-        statusEl.title = d.permissionDeniedPaths.length
-          ? `权限受限目录样本：\n${d.permissionDeniedPaths.join('\n')}`
-          : '';
-      }
-      setStatus(`扫描完成 · 安全可清 ${fmtBytes(data.totalSafeSize || 0)}${diagSuffix}`, 'ok');
+      if (data && data.cancelled) return;
+      if (onComplete) await onComplete(data);
     } catch (err) {
-      if (!state.clean.items.length) {
-        body.innerHTML = `<div class="pip-loading">扫描失败：${esc(err.message)}</div>`;
+      if (onErrorFallback) {
+        onErrorFallback(targetBody, err);
       } else {
-        toast(`扫描失败：${err.message}`);
+        toast(`${failLabel}：${err.message}`);
       }
-      setStatus('扫描失败', 'error');
+      setStatus(failLabel, 'error');
     } finally {
-      state.clean.scanning = false;
-      setListLoading(body, false);
+      setScanning(false);
+      if (showLoading) setListLoading(targetBody, false);
+    }
+  }
+
+  function runProgressiveCleanScan(cfg) {
+    return runProgressiveStream({ body: $('#clean-table-body'), ...cfg });
+  }
+
+  // 顶层统一刷新出口：所有业务视图（Homebrew / 桌面应用 / 垃圾清理+Git / Docker / pip / npm）共用统一分派
+  async function refreshActiveView(opts = {}) {
+    switch (state.view) {
+      case 'npm': return refreshNpm();
+      case 'pip': return refreshPip();
+      case 'apps': return loadDesktopApps({ label: '正在刷新应用列表…', ...opts });
+      case 'clean': return loadCleanActiveTab({ force: true, ...opts });
+      case 'docker': return loadDockerOverview(opts);
+      default: return scan(opts);
+    }
+  }
+  async function loadCleanActiveTab(opts = {}) {
+    if (state.clean.cat === 'git' && !opts.includeDownloads) {
+      return loadGitScan(opts);
+    }
+    return loadCleanScan(opts);
+  }
+
+  async function loadCleanScan(opts = {}) {
+    const { animateRemove = false, includeDownloads = false } = opts;
+    const wantDownloads = Boolean(includeDownloads || state.clean.cat === 'downloads' || state.clean.downloadsIncluded);
+    const scanArgs = { includeDownloads: wantDownloads };
+    try {
+      const rawRoots = JSON.parse(localStorage.getItem('brewManager.cleanWorkspaceRoots') || 'null');
+      if (Array.isArray(rawRoots) && rawRoots.length) scanArgs.workspaceRoots = rawRoots;
+      const rawPlugins = JSON.parse(localStorage.getItem('brewManager.cleanEnabledPlugins') || 'null');
+      if (Array.isArray(rawPlugins) && rawPlugins.length) scanArgs.enabledPlugins = rawPlugins;
+    } catch (_) {}
+
+    const isInitial = !state.clean.loaded;
+    await runProgressiveCleanScan({
+      action: 'cleanScan',
+      args: scanArgs,
+      isScanning: () => state.clean.scanning,
+      setScanning: (v) => { state.clean.scanning = v; },
+      cancelAction: 'cleanCancelScan',
+      showLoading: true,
+      loadingText: isInitial ? '正在扫描所有应用、浏览器与系统缓存…' : '正在刷新垃圾清理列表…',
+      busyStatus: '正在扫描可清理缓存与孤立依赖…',
+      progressLabel: '正在并发计量',
+      failLabel: '扫描失败',
+      onSkeleton: (ev) => {
+        if (!Array.isArray(ev.skeletonItems)) return;
+        state.clean.items = ev.skeletonItems;
+        state.clean.loaded = true;
+        state.clean.selected.clear();
+        state.clean.expanded.clear();
+        state.clean.appExpanded.clear();
+        state.clean.children = {};
+        state.clean.childSelected = {};
+        hydrateCleanIcons();
+      },
+      onProgress: (ev) => {
+        let changed = false;
+        if (Array.isArray(ev.removedIds) && ev.removedIds.length) {
+          const rem = new Set(ev.removedIds);
+          state.clean.items = state.clean.items.filter((it) => !rem.has(it.id));
+          changed = true;
+        }
+        if (ev.partialSizes) {
+          for (const it of state.clean.items) {
+            if (ev.partialSizes[it.id] != null) {
+              it.size = ev.partialSizes[it.id];
+              if (it.skipReason === '扫描中…') it.skipReason = null;
+              changed = true;
+            }
+            if (ev.partialModifiedAt && ev.partialModifiedAt[it.id] != null) {
+              it.modifiedAt = ev.partialModifiedAt[it.id];
+              changed = true;
+            }
+          }
+        }
+        return changed;
+      },
+      onComplete: (data) => {
+        const items = (data && data.items) || [];
+        state.clean.items = items;
+        state.clean.brewSkipped = (data && data.brewSkipped) || [];
+        state.clean.downloadsIncluded = Boolean(data && data.downloadsIncluded);
+        state.clean.diagnostics = {
+          permissionDeniedCount: (data && data.permissionDeniedCount) || 0,
+          permissionDeniedPaths: (data && data.permissionDeniedPaths) || [],
+          datalessFileCount: (data && data.datalessFileCount) || 0,
+          sharedCloneBytes: (data && data.sharedCloneBytes) || 0,
+          scanDurationMs: (data && data.scanDurationMs) || 0
+        };
+        state.clean.loaded = true;
+        state.clean.selected.clear();
+        state.clean.expanded.clear();
+        state.clean.appExpanded.clear();
+        state.clean.children = {};
+        state.clean.childSelected = {};
+        renderCleanView({ animateRemove });
+        hydrateCleanIcons();
+        const d = state.clean.diagnostics;
+        const diagParts = [];
+        if (d.scanDurationMs > 0) diagParts.push(`${d.scanDurationMs}ms`);
+        if (d.permissionDeniedCount > 0) diagParts.push(`${d.permissionDeniedCount} 个受限目录已跳过`);
+        if (d.datalessFileCount > 0) diagParts.push(`${d.datalessFileCount} 个云占位符(0B)`);
+        if (d.sharedCloneBytes > 0) diagParts.push(`含 APFS 共享克隆 ${fmtBytes(d.sharedCloneBytes)}`);
+        const diagSuffix = diagParts.length ? ` · ${diagParts.join(' · ')}` : '';
+        const statusEl = $('#status-text');
+        if (statusEl) {
+          statusEl.title = d.permissionDeniedPaths.length
+            ? `权限受限目录样本：\n${d.permissionDeniedPaths.join('\n')}`
+            : '';
+        }
+        setStatus(`扫描完成 · 安全可清 ${fmtBytes((data && data.totalSafeSize) || 0)}${diagSuffix}`, 'ok');
+      },
+      onErrorFallback: (body, err) => {
+        if (!state.clean.items.length) {
+          body.innerHTML = `<div class="pip-loading">扫描失败：${esc(err.message)}</div>`;
+        } else {
+          toast(`扫描失败：${err.message}`);
+        }
+      }
+    });
+  }
+
+  async function hydrateCleanIcons() {
+    const missing = [];
+    const seen = new Set();
+    for (const it of state.clean.items) {
+      if (it.category !== 'apps' || !it.appId || it.appIcon || seen.has(it.appId)) continue;
+      seen.add(it.appId);
+      missing.push(it.appId);
+    }
+    if (!missing.length) return;
+    try {
+      const res = await call('cleanResolveIcons', { appIds: missing });
+      const icons = (res && res.icons) || {};
+      const keys = Object.keys(icons);
+      if (!keys.length) return;
+      for (const it of state.clean.items) {
+        if (it.appId && icons[it.appId]) {
+          it.appIcon = icons[it.appId];
+        }
+      }
+      const body = $('#clean-table-body');
+      if (!body) return;
+      body.querySelectorAll('.clean-app-icon-fallback[data-icon-appid]').forEach((el) => {
+        const aid = el.getAttribute('data-icon-appid');
+        const src = aid && icons[aid];
+        if (!src) return;
+        const img = document.createElement('img');
+        img.className = 'clean-app-icon';
+        img.src = src;
+        img.alt = '';
+        el.replaceWith(img);
+      });
+    } catch (_) {
+      // 图标异步补全失败时静默保留首字母占位，不影响主流程
+    }
+  }
+
+  async function refreshCleanedItemsPartially(cleanedIds) {
+    if (!cleanedIds || !cleanedIds.length) return;
+    try {
+      const data = await call('cleanRefreshItems', {
+        ids: cleanedIds,
+        expandedIds: Array.from(state.clean.expanded)
+      });
+      const updatedMap = new Map((data.updatedItems || []).map((it) => [it.id, it]));
+      const removedSet = new Set(data.removedIds || []);
+      const nextItems = [];
+      for (const it of state.clean.items) {
+        if (removedSet.has(it.id)) continue;
+        if (updatedMap.has(it.id)) {
+          const fresh = updatedMap.get(it.id);
+          if (!fresh.appIcon && it.appIcon) fresh.appIcon = it.appIcon;
+          nextItems.push(fresh);
+        } else {
+          nextItems.push(it);
+        }
+      }
+      state.clean.items = nextItems;
+      for (const id of cleanedIds) {
+        state.clean.selected.delete(id);
+        delete state.clean.childSelected[id];
+        if (removedSet.has(id)) {
+          state.clean.expanded.delete(id);
+          delete state.clean.children[id];
+        } else if (data.childrenByParentId && data.childrenByParentId[id]) {
+          state.clean.children[id] = data.childrenByParentId[id];
+        } else {
+          delete state.clean.children[id];
+        }
+      }
+      renderCleanView({ animateRemove: true });
+      setStatus(`局部刷新完成 · 安全可清 ${fmtBytes(data.totalSafeSize || 0)}`, 'ok');
+    } catch (_) {
+      await loadCleanScan({ animateRemove: true });
     }
   }
 
@@ -2707,7 +2943,7 @@
         });
   }
 
-  function buildCleanItemRowHtml(it) {
+  function buildCleanItemRowHtml(it, inGroup = false) {
     const pState = cleanParentCheckState(it);
     const chkCls = pState === 'checked' ? ' checked' : (pState === 'indeterminate' ? ' indeterminate' : '');
     let safetyBadge;
@@ -2769,6 +3005,14 @@
       }
     }
 
+    const disclosureSvg = '<svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M3.2 1.8L7.2 5L3.2 8.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const showAppIcon = !inGroup && it.category === 'apps';
+    const itemIconHtml = showAppIcon
+      ? (it.appIcon
+        ? `<img class="clean-app-icon" src="${it.appIcon}" alt="">`
+        : `<div class="clean-app-icon-fallback" data-icon-appid="${esc(it.appId || '')}">${esc((it.appName || it.name || '?').slice(0, 1).toUpperCase())}</div>`)
+      : '';
+
     return `
       <div class="clean-row-wrap" data-clean-wrap="${esc(it.id)}">
         <div class="clean-row" data-clean-id="${esc(it.id)}">
@@ -2776,7 +3020,16 @@
             <div class="checkbox${chkCls}" data-clean-check="${esc(it.id)}"></div>
           </div>
           <div class="apps-name-wrap">
-            <div class="apps-name" title="${esc(it.name)}">${esc(it.name)}</div>
+            <div class="clean-name-line">
+              ${canExpand
+                ? `<button class="clean-disclosure-btn${isExpanded ? ' expanded' : ''}" data-clean-expand="${esc(it.id)}" title="${isExpanded ? '收起下级目录' : '展开勾选下级目录/文件'}">${disclosureSvg}</button>`
+                : '<span class="clean-disclosure-spacer"></span>'}
+              ${itemIconHtml}
+              <div class="apps-name" title="${esc(it.name)}">${esc(it.name)}</div>
+              ${canExpand
+                ? `<button class="clean-subhint-pill${isExpanded ? ' active' : ''}" data-clean-expand="${esc(it.id)}" title="${isExpanded ? '收起下级目录' : '点击展开下级目录/文件'}">${isExpanded ? '收起明细' : '子目录'}</button>`
+                : ''}
+            </div>
             <div class="apps-meta" title="${esc(subLine)}">${esc(subLine)}</div>
           </div>
           <div><span class="badge gray">${cleanCategoryLabel(it.category)}</span></div>
@@ -2784,7 +3037,6 @@
           <div class="clean-date">${fmtDate(it.modifiedAt)}</div>
           <div>${safetyBadge}</div>
           <div class="clean-ops">
-            ${canExpand ? `<button class="clean-expand-btn" data-clean-expand="${esc(it.id)}" title="${isExpanded ? '收起明细' : '展开勾选子文件'}">${isExpanded ? '▾' : '▸'}</button>` : ''}
             ${it.path ? `<button class="pip-op-btn" data-clean-reveal="${esc(it.path)}" title="在访达中显示">定位</button>` : ''}
           </div>
         </div>
@@ -2840,8 +3092,17 @@
             size: (it) => it.size || 0,
             date: (it) => it.modifiedAt || 0,
           });
-      itemsHtml = `<div class="clean-app-items">${sortedItems.map(buildCleanItemRowHtml).join('')}</div>`;
+      itemsHtml = `<div class="clean-app-items">${sortedItems.map((it) => buildCleanItemRowHtml(it, true)).join('')}</div>`;
     }
+
+    const disclosureSvg = '<svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M3.2 1.8L7.2 5L3.2 8.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const groupIcon = group.items.find((x) => x.appIcon)?.appIcon || null;
+    const showGroupIcon = !isSysLogs && group.category === 'apps';
+    const groupIconHtml = showGroupIcon
+      ? (groupIcon
+        ? `<img class="clean-app-icon" src="${groupIcon}" alt="">`
+        : `<div class="clean-app-icon-fallback" data-icon-appid="${esc(group.appId || '')}">${esc((group.appName || '?').slice(0, 1).toUpperCase())}</div>`)
+      : '';
 
     return `
       <div class="clean-app-wrap" data-clean-app="${esc(group.appId)}">
@@ -2850,7 +3111,12 @@
             <div class="checkbox${chkCls}" data-clean-app-check="${esc(group.appId)}"></div>
           </div>
           <div class="apps-name-wrap">
-            <div class="apps-name" title="${esc(group.appName)}">${esc(group.appName)}</div>
+            <div class="clean-name-line">
+              <button class="clean-disclosure-btn${isExpanded ? ' expanded' : ''}" data-clean-app-expand="${esc(group.appId)}" title="${isExpanded ? '收起应用缓存列表' : '展开应用缓存列表'}">${disclosureSvg}</button>
+              ${groupIconHtml}
+              <div class="apps-name" title="${esc(group.appName)}">${esc(group.appName)}</div>
+              <span class="clean-count-pill">${group.items.length} 项</span>
+            </div>
             <div class="apps-meta">${esc(metaText)}</div>
           </div>
           <div><span class="badge gray">${cleanCategoryLabel(group.category)}</span></div>
@@ -2858,7 +3124,6 @@
           <div class="clean-date">${fmtDate(group.date || null)}</div>
           <div>${safetyBadge}</div>
           <div class="clean-ops">
-            <button class="clean-expand-btn" data-clean-app-expand="${esc(group.appId)}" title="${isExpanded ? '收起应用缓存列表' : '展开应用缓存列表'}">${isExpanded ? '▾' : '▸'}</button>
             <button class="clean-app-clean-btn" data-clean-app-run="${esc(group.appId)}" title="仅清理该应用缓存">清理</button>
           </div>
         </div>
@@ -2866,17 +3131,162 @@
       </div>`;
   }
 
-  function renderCleanView(opts = {}) {
-    const dlBar = $('#clean-dl-bar');
-    if (dlBar) dlBar.hidden = state.clean.cat !== 'downloads';
+  function gitCutoffSeconds(range) {
+    switch (range) {
+      case '7d': return 7 * 86400;
+      case '30d': return 30 * 86400;
+      case '90d': return 90 * 86400;
+      case '365d': return 365 * 86400;
+      default: return 0;
+    }
+  }
 
-    const body = $('#clean-table-body');
+  function gitFilteredRepos() {
+    const q = (state.query || '').trim().toLowerCase();
+    const cutoff = gitCutoffSeconds(state.clean.git.range);
+    const now = Date.now() / 1000;
+    const list = (state.clean.git.repos || []).filter((r) => {
+      if (q && !(r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q) || (r.branch || '').toLowerCase().includes(q))) {
+        return false;
+      }
+      if (cutoff > 0) {
+        const ts = r.lastCommitAt || r.modifiedAt || now;
+        if ((now - ts) < cutoff) return false;
+      }
+      return true;
+    });
+    return state.clean.sort.key === 'none'
+      ? list
+      : sortList(list, state.clean.sort, {
+          name: (r) => r.name,
+          size: (r) => r.gitSize || 0,
+          date: (r) => r.lastCommitAt || r.modifiedAt || 0,
+        });
+  }
+
+  function renderGitFoldersBar() {
+    const el = $('#clean-git-folders');
+    if (!el) return;
+    const isGit = state.clean.cat === 'git';
+    el.hidden = !isGit;
+    if (!isGit) return;
+    const defs = state.clean.git.defaultFolders || [];
+    const cust = state.clean.git.customFolders || [];
+    const chips = [
+      ...defs.map((p) => `<span class="clean-git-chip" title="${esc(p)}">${esc(p.replace(/^\/Users\/[^/]+/, '~'))}</span>`),
+      ...cust.map((p) => `<span class="clean-git-chip custom" title="${esc(p)}">${esc(p.replace(/^\/Users\/[^/]+/, '~'))} <button class="clean-git-chip-rm" data-git-rm-folder="${esc(p)}" title="移除自定义目录">×</button></span>`)
+    ];
+    el.innerHTML = chips.length
+      ? `<span class="clean-git-chip-label">扫描目录：</span>${chips.join('')}`
+      : '<span class="clean-git-chip-label">未检测到默认代码目录，请点击右上角「+ 添加项目目录」</span>';
+  }
+
+  async function loadGitScan(opts = {}) {
+    const { force = false } = opts;
+    const isInitial = !state.clean.git.loaded;
+    await runProgressiveCleanScan({
+      action: 'gitScan',
+      args: { force },
+      isScanning: () => Boolean(state.clean.git.scanning),
+      setScanning: (v) => { state.clean.git.scanning = v; },
+      cancelAction: 'cancelGitScan',
+      showLoading: state.clean.cat === 'git',
+      loadingText: isInitial ? '正在搜索本地 Git 项目缓存…' : '正在重新扫描 Git 仓库…',
+      busyStatus: '正在流式扫描 Git 项目 .git 缓存…',
+      progressLabel: '正在扫描 Git 仓库',
+      failLabel: 'Git 扫描失败',
+      onSkeleton: (ev) => {
+        if (Array.isArray(ev.defaultFolders)) state.clean.git.defaultFolders = ev.defaultFolders;
+        if (Array.isArray(ev.customFolders)) state.clean.git.customFolders = ev.customFolders;
+        if (Array.isArray(ev.skeletonRepos)) {
+          state.clean.git.repos = ev.skeletonRepos;
+          state.clean.git.loaded = true;
+        }
+      },
+      onProgress: (ev) => {
+        if (!Array.isArray(ev.partialRepos) || !ev.partialRepos.length) return false;
+        const byId = new Map(state.clean.git.repos.map((r) => [r.id, r]));
+        let changed = false;
+        for (const pr of ev.partialRepos) {
+          byId.set(pr.id, pr);
+          changed = true;
+        }
+        if (changed) {
+          state.clean.git.repos = Array.from(byId.values());
+        }
+        return changed;
+      },
+      onComplete: (data) => {
+        state.clean.git.repos = (data && data.repos) || [];
+        state.clean.git.defaultFolders = (data && data.defaultFolders) || [];
+        state.clean.git.customFolders = (data && data.customFolders) || [];
+        state.clean.git.totalGitSize = (data && data.totalGitSize) || 0;
+        state.clean.git.scanDurationMs = (data && data.scanDurationMs) || 0;
+        state.clean.git.loaded = true;
+        const validIds = new Set(state.clean.git.repos.map((r) => r.id));
+        for (const sid of Array.from(state.clean.git.selected)) {
+          if (!validIds.has(sid)) state.clean.git.selected.delete(sid);
+        }
+        renderCleanView();
+        setStatus(`Git 扫描完成 · 共 ${state.clean.git.repos.length} 个项目，总计 ${fmtBytes(state.clean.git.totalGitSize)} (${state.clean.git.scanDurationMs}ms)`, 'ok');
+      }
+    });
+  }
+
+  function buildGitRepoRowHtml(r) {
+    const checked = state.clean.git.selected.has(r.id);
+    const isPending = r.gitSize < 0;
+    const ts = r.lastCommitAt || r.modifiedAt || null;
+    const detailParts = [r.path.replace(/^\/Users\/[^/]+/, '~')];
+    if (r.branch) detailParts.push(`分支 ${r.branch}`);
+    if (r.lfsSize > 0) detailParts.push(`含 LFS ${fmtBytes(r.lfsSize)}`);
+    const safetyBadge = isPending
+      ? '<span class="badge gray">扫描中…</span>'
+      : (r.hasUncommitted
+        ? '<span class="badge orange" title="存在未提交改动；git gc 不会影响工作区改动，但移除 .git 前请注意">有未提交改动</span>'
+        : '<span class="badge green" title="可通过 git gc 安全压缩过期对象与 reflog">安全瘦身</span>');
+    return `
+      <div class="clean-row-wrap" data-git-wrap="${esc(r.id)}">
+        <div class="clean-row" data-git-id="${esc(r.id)}">
+          <div class="clean-col-check">
+            <div class="checkbox${checked ? ' checked' : ''}" data-git-check="${esc(r.id)}"></div>
+          </div>
+          <div class="apps-name-wrap">
+            <div class="clean-name-line">
+              <div class="apps-name" title="${esc(r.name)}">${esc(r.name)}</div>
+              ${r.branch ? `<span class="clean-count-pill">${esc(r.branch)}</span>` : ''}
+            </div>
+            <div class="apps-meta" title="${esc(detailParts.join(' · '))}">${esc(detailParts.join(' · '))}</div>
+          </div>
+          <div><span class="badge gray">Git 仓库</span></div>
+          <div class="clean-size">${isPending ? '计算中…' : fmtBytes(r.gitSize)}</div>
+          <div class="clean-date">${fmtDate(ts)}</div>
+          <div>${safetyBadge}</div>
+          <div class="clean-ops">
+            <button class="pip-op-btn" data-clean-reveal="${esc(r.gitDirPath)}" title="在访达中显示 .git">定位</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function resolveCleanRenderSpec() {
+    if (state.clean.cat === 'git') {
+      return {
+        rows: gitFilteredRepos(),
+        emptyHtml: state.clean.git.loaded
+          ? '当前时间范围或搜索条件下没有匹配的 Git 项目，可点击上方「+ 添加项目目录」扩展扫描路径'
+          : '正在扫描 Git 项目…',
+        getKey: (r) => r.id,
+        getSig: (r) => `${r.gitSize}|${r.branch || ''}|${r.lastCommitAt || r.modifiedAt || 0}|${r.hasUncommitted ? 1 : 0}|${state.clean.git.selected.has(r.id) ? 1 : 0}|${state.clean.sort.key}:${state.clean.sort.dir}`,
+        buildRowHtml: buildGitRepoRowHtml,
+      };
+    }
+
     const filtered = cleanFilteredItems();
     const entries = buildCleanDisplayEntries(filtered);
     const hasQuery = Boolean((state.query || '').trim());
-
-    patchKeyedRows(body, entries, {
-      animateRemove: !!opts.animateRemove,
+    return {
+      rows: entries,
       emptyHtml: '当前分类下没有可清理的缓存文件',
       getKey: (e) => e.key,
       getSig: (e) => {
@@ -2905,8 +3315,26 @@
         }
         return buildCleanItemRowHtml(e.item);
       },
-    });
+    };
+  }
 
+  // 顶层统一渲染出口：所有清理分类（含 Git 仓库与普通应用缓存）共用同一套 DOM diff 与选择状态更新
+  function renderCleanView(opts = {}) {
+    const dlBar = $('#clean-dl-bar');
+    if (dlBar) dlBar.hidden = state.clean.cat !== 'downloads';
+    const gitBar = $('#clean-git-bar');
+    if (gitBar) gitBar.hidden = state.clean.cat !== 'git';
+    renderGitFoldersBar();
+
+    const body = $('#clean-table-body');
+    const spec = resolveCleanRenderSpec();
+    patchKeyedRows(body, spec.rows, {
+      animateRemove: !!opts.animateRemove,
+      emptyHtml: spec.emptyHtml,
+      getKey: spec.getKey,
+      getSig: spec.getSig,
+      buildRowHtml: spec.buildRowHtml,
+    });
     updateCleanSelectionUI();
   }
 
@@ -2970,6 +3398,22 @@
   }
 
   function updateCleanSelectionUI() {
+    if (state.clean.cat === 'git') {
+      const picked = (state.clean.git.repos || []).filter((r) => state.clean.git.selected.has(r.id));
+      const count = picked.length;
+      const bytes = picked.reduce((a, r) => a + Math.max(0, r.gitSize || 0), 0);
+      const runBtn = $('#clean-run');
+      if (runBtn) {
+        runBtn.disabled = count === 0;
+        runBtn.textContent = count > 0 ? `清理 Git (${count} · ${fmtBytes(bytes)})` : '清理选中';
+      }
+      const sub = $('#clean-sub');
+      if (sub) {
+        sub.textContent = `已扫描 ${state.clean.git.repos.length} 个 Git 仓库 · .git 合计占用 ${fmtBytes(state.clean.git.totalGitSize)} · 支持按时间范围瘦身或隔离`;
+      }
+      return;
+    }
+
     let count = 0;
     let bytes = 0;
     for (const it of state.clean.items) {
@@ -2990,6 +3434,112 @@
         : '';
       sub.textContent = `共发现 ${state.clean.items.length} 项 · 已选 ${count} 项（预计释放 ${fmtBytes(bytes)}，点右侧 ▸ 可展开勾选具体文件）${skipNote}`;
     }
+  }
+
+  async function executeGitCleanModal() {
+    if (state.busy) return;
+    const picked = (state.clean.git.repos || []).filter((r) => state.clean.git.selected.has(r.id));
+    if (!picked.length) return;
+    const totalBytes = picked.reduce((a, r) => a + Math.max(0, r.gitSize || 0), 0);
+    let timeRange = state.clean.git.range || '30d';
+    let cleanMode = 'gc';
+
+    showModal({
+      title: '清理 Git 项目缓存',
+      sub: `已选 ${picked.length} 个仓库 · 当前 .git 总占用 ${fmtBytes(totalBytes)}`,
+      wide: true,
+      body: `
+        <div class="impact-row" style="margin-bottom:8px">
+          <span class="label">时间范围</span>
+          <select id="git-clean-range-select" class="git-range-select">
+            <option value="all" ${timeRange === 'all' ? 'selected' : ''}>全部过期缓存与不可达对象 (now)</option>
+            <option value="7d" ${timeRange === '7d' ? 'selected' : ''}>7 天前过期对象与 reflog</option>
+            <option value="30d" ${timeRange === '30d' ? 'selected' : ''}>30 天前过期对象与 reflog</option>
+            <option value="90d" ${timeRange === '90d' ? 'selected' : ''}>90 天前过期对象与 reflog</option>
+            <option value="365d" ${timeRange === '365d' ? 'selected' : ''}>1 年前过期对象与 reflog</option>
+          </select>
+        </div>
+        <div class="clean-mode-row" id="git-clean-mode-row">
+          <label class="clean-mode-opt active" data-git-mode="gc">
+            <div class="clean-mode-title">安全瘦身（git gc · 推荐）</div>
+            <div class="clean-mode-desc">按所选时间范围清理过期 reflog、松散不可达对象与本地 LFS 缓存并压缩包文件，保留代码与完整提交历史。</div>
+          </label>
+          <label class="clean-mode-opt" data-git-mode="remove-git">
+            <div class="clean-mode-title">移除 .git 历史（进隔离区）</div>
+            <div class="clean-mode-desc">将整个 .git 目录移入安全隔离区以彻底释放空间（保留代码文件，且可在恢复中心一键还原 .git）。</div>
+          </label>
+        </div>
+        <div class="apps-checklist" style="margin-top:10px;max-height:190px">
+          ${picked.map((r) => `
+            <div class="apps-check-item" style="cursor:default">
+              <div class="apps-item-main">
+                <div class="apps-item-top">
+                  <span class="apps-item-label">${esc(r.name)}</span>
+                  <span class="apps-item-size">${fmtBytes(r.gitSize)}</span>
+                </div>
+                <div class="apps-item-path mono">${esc(r.path.replace(/^\/Users\/[^/]+/, '~'))}</div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `,
+      actions: `
+        <button class="btn ghost" id="modal-cancel">取消</button>
+        <button class="btn danger" id="modal-confirm">开始清理</button>`,
+    });
+
+    $('#git-clean-range-select').addEventListener('change', (e) => { timeRange = e.target.value; });
+    $$('#git-clean-mode-row .clean-mode-opt').forEach((opt) => {
+      opt.addEventListener('click', () => {
+        cleanMode = opt.dataset.gitMode;
+        $$('#git-clean-mode-row .clean-mode-opt').forEach((x) => x.classList.toggle('active', x === opt));
+      });
+    });
+    $('#modal-cancel').addEventListener('click', closeModal);
+    $('#modal-confirm').addEventListener('click', async () => {
+      state.busy = true;
+      closeModal();
+      showModal({
+        title: '正在清理 Git 缓存',
+        sub: `共 ${picked.length} 个项目`,
+        body: '<div class="log-view" id="log-view"></div>',
+        actions: '<button class="btn ghost" id="modal-close-log" disabled>执行中…</button>',
+        dismissible: false,
+      });
+      const logView = $('#log-view');
+      const append = (text, cls) => {
+        const line = document.createElement('div');
+        line.className = 'log-line' + (cls ? ` ${cls}` : '');
+        line.textContent = text;
+        logView.appendChild(line);
+        logView.scrollTop = logView.scrollHeight;
+      };
+      const finishBtn = $('#modal-close-log');
+      try {
+        const res = await call('gitClean', {
+          repoPaths: picked.map((r) => r.path),
+          timeRange,
+          cleanMode,
+        }, (payload) => {
+          if (payload && payload.line) append(payload.line);
+        });
+        append(`✓ 完成，共释放 ${fmtBytes((res && res.freedBytes) || 0)}`, 'ok');
+        finishBtn.disabled = false;
+        finishBtn.textContent = '完成';
+        finishBtn.addEventListener('click', closeModal);
+        setTimeout(async () => {
+          closeModal();
+          await loadGitScan({ force: true });
+        }, 350);
+      } catch (err) {
+        append(`✗ ${err.message}`, 'err');
+        finishBtn.disabled = false;
+        finishBtn.textContent = '关闭';
+        finishBtn.addEventListener('click', closeModal);
+      } finally {
+        state.busy = false;
+      }
+    });
   }
 
   async function executeCleanView(chosenOverride = null, modalTitle = '确认清理选中项') {
@@ -3101,7 +3651,7 @@
         const res = await call('cleanExecute', { items: payloadItems, storageMode: mode, runningPolicy }, (payload) => {
           if (payload && payload.line) append(payload.line, payload.line.startsWith('$ ') ? 'cmd' : '');
         });
-        const hasBrew = chosen.some((it) => it.category === 'brew');
+        const hasBrewCli = chosen.some((it) => it.cleanKind === 'brew-cleanup' || it.cleanKind === 'brew-cleanup-all' || it.cleanKind === 'brew-autoremove');
         if (res && res.code === 0) {
           append('✓ 清理完成', 'ok');
           setStatus('垃圾清理完成', 'ok');
@@ -3110,9 +3660,13 @@
           finishBtn.addEventListener('click', closeModal);
           setTimeout(async () => {
             closeModal();
-            await loadCleanScan({ animateRemove: true });
-            if (hasBrew) { try { await scan({ animateRemove: true }); } catch (_) {} }
-          }, 500);
+            if (hasBrewCli) {
+              await loadCleanScan({ animateRemove: true });
+              try { await scan({ animateRemove: true }); } catch (_) {}
+            } else {
+              await refreshCleanedItemsPartially(chosen.map((it) => it.id));
+            }
+          }, 220);
         } else {
           append('✗ 部分项目清理失败，请查看上方日志', 'err');
           setStatus('部分清理失败', 'error');
@@ -3160,7 +3714,15 @@
           <div style="font-weight:600;font-size:12.5px">隔离区当前暂存：${fmtBytes(qBytes)}</div>
           <div class="apps-meta">${expiredCount > 0 ? `其中 ${expiredCount} 个批次已超过 7 天，可随时彻底释放磁盘空间` : '彻底释放后仍保留目录骨架急救清单'}</div>
         </div>
-        <button class="btn danger" id="rec-purge-all" ${qBytes > 0 ? '' : 'disabled'}>清空隔离区释放空间</button>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <select id="rec-conflict-policy" class="pip-op-btn" title="原路径已有新文件时的还原冲突策略" style="padding:4px 8px">
+            <option value="safeMerge" selected>冲突策略：安全合并补缺</option>
+            <option value="backupAndOverwrite">冲突策略：备份现存(.bak)并覆盖</option>
+            <option value="skipExisting">冲突策略：跳过已存在</option>
+          </select>
+          <button class="btn ghost" id="rec-purge-expired" ${expiredCount > 0 ? '' : 'disabled'}>清理过期批次 (${expiredCount})</button>
+          <button class="btn danger" id="rec-purge-all" ${qBytes > 0 ? '' : 'disabled'}>清空隔离区释放空间</button>
+        </div>
       </div>
       <div id="rec-batches-wrap" style="max-height:360px;overflow-y:auto">
         ${batches.length ? batches.map((b) => {
@@ -3212,6 +3774,15 @@
     });
     $('#modal-close-rec').addEventListener('click', closeModal);
 
+    const purgeExpiredBtn = $('#rec-purge-expired');
+    if (purgeExpiredBtn) {
+      purgeExpiredBtn.addEventListener('click', async () => {
+        const r = await call('cleanPurgeQuarantine', { mode: 'expired' });
+        toast(`已清理过期批次并释放 ${fmtBytes((r && r.reclaimedBytes) || 0)}`);
+        openCleanRecoveryModal();
+      });
+    }
+
     const purgeAllBtn = $('#rec-purge-all');
     if (purgeAllBtn) {
       purgeAllBtn.addEventListener('click', async () => {
@@ -3232,18 +3803,22 @@
         }
         const rb = e.target.closest('[data-rec-restore-batch]');
         if (rb) {
-          const r = await call('cleanRestoreBatch', { batchId: rb.dataset.recRestoreBatch, conflictPolicy: 'safeMerge' });
-          toast((r && r.messages && r.messages[0]) || '已执行撤销');
+          const policy = ($('#rec-conflict-policy') && $('#rec-conflict-policy').value) || 'safeMerge';
+          const r = await call('cleanRestoreBatch', { batchId: rb.dataset.recRestoreBatch, conflictPolicy: policy });
+          toast((r && r.messages && r.messages[0]) || '已执行还原');
           openCleanRecoveryModal();
-          loadCleanScan();
+          if (state.view === 'apps' || state.apps.loaded) loadDesktopApps({ animateRemove: false });
+          if (state.clean.loaded) loadCleanScan();
           return;
         }
         const ri = e.target.closest('[data-rec-restore-item]');
         if (ri) {
-          const r = await call('cleanRestoreBatch', { batchId: ri.dataset.recBatch, entryIds: [ri.dataset.recRestoreItem], conflictPolicy: 'safeMerge' });
-          toast((r && r.messages && r.messages[0]) || '已执行撤销');
+          const policy = ($('#rec-conflict-policy') && $('#rec-conflict-policy').value) || 'safeMerge';
+          const r = await call('cleanRestoreBatch', { batchId: ri.dataset.recBatch, entryIds: [ri.dataset.recRestoreItem], conflictPolicy: policy });
+          toast((r && r.messages && r.messages[0]) || '已执行还原');
           openCleanRecoveryModal();
-          loadCleanScan();
+          if (state.view === 'apps' || state.apps.loaded) loadDesktopApps({ animateRemove: false });
+          if (state.clean.loaded) loadCleanScan();
           return;
         }
         const rep = e.target.closest('[data-rec-repair-batch]');
@@ -3312,12 +3887,7 @@
     $('#btn-refresh').addEventListener('click', async () => {
       if (state.busy) return;
       try {
-        if (state.view === 'npm') await refreshNpm();
-        else if (state.view === 'pip') await refreshPip();
-        else if (state.view === 'apps') await loadDesktopApps({ label: '正在刷新应用列表…' });
-        else if (state.view === 'clean') await loadCleanScan();
-        else if (state.view === 'docker') await loadDockerOverview();
-        else await scan();
+        await refreshActiveView();
       } catch (e) { toast(e.message); }
     });
 
@@ -3382,7 +3952,45 @@
       $$('#clean-cats button').forEach((b) => b.classList.toggle('active', b === btn));
       renderCleanView();
       if (state.clean.cat === 'downloads' && !state.clean.downloadsIncluded) {
-        loadCleanScan({ includeDownloads: true });
+        loadCleanActiveTab({ includeDownloads: true });
+      } else if (state.clean.cat === 'git' && !state.clean.git.loaded) {
+        loadCleanActiveTab();
+      }
+    });
+    $('#clean-git-ranges').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      state.clean.git.range = btn.dataset.gitRange;
+      $$('#clean-git-ranges button').forEach((b) => b.classList.toggle('active', b === btn));
+      renderCleanView();
+    });
+    $('#clean-git-add-folder').addEventListener('click', async () => {
+      try {
+        const res = await call('gitAddFolder');
+        if (res && !res.cancelled) {
+          await loadGitScan({ force: true });
+        }
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    $('#clean-git-rescan').addEventListener('click', () => loadGitScan({ force: true }));
+    $('#clean-git-sel-all').addEventListener('click', () => {
+      for (const r of gitFilteredRepos()) state.clean.git.selected.add(r.id);
+      renderCleanView();
+    });
+    $('#clean-git-unsel-all').addEventListener('click', () => {
+      for (const r of gitFilteredRepos()) state.clean.git.selected.delete(r.id);
+      renderCleanView();
+    });
+    $('#clean-git-folders').addEventListener('click', async (e) => {
+      const rm = e.target.closest('[data-git-rm-folder]');
+      if (!rm) return;
+      try {
+        await call('gitRemoveFolder', { path: rm.dataset.gitRmFolder });
+        await loadGitScan({ force: true });
+      } catch (err) {
+        toast(err.message);
       }
     });
     $('#clean-dl-types').addEventListener('click', (e) => {
@@ -3430,8 +4038,22 @@
       }
       renderCleanView();
     });
-    $('#clean-run').addEventListener('click', () => executeCleanView());
+    $('#clean-run').addEventListener('click', () => {
+      if (state.clean.cat === 'git') executeGitCleanModal();
+      else executeCleanView();
+    });
     $('#clean-table-body').addEventListener('click', (e) => {
+      const gitChk = e.target.closest('[data-git-check]');
+      const gitRow = e.target.closest('[data-git-id]');
+      if ((gitChk || gitRow) && !e.target.closest('[data-clean-reveal]')) {
+        const gid = gitChk ? gitChk.dataset.gitCheck : gitRow.dataset.gitId;
+        if (!gid) return;
+        if (state.clean.git.selected.has(gid)) state.clean.git.selected.delete(gid);
+        else state.clean.git.selected.add(gid);
+        renderCleanView();
+        return;
+      }
+
       const appRun = e.target.closest('[data-clean-app-run]');
       if (appRun) { executeCleanForApp(appRun.dataset.cleanAppRun); return; }
 
@@ -3552,6 +4174,7 @@
       if (un) beginPipUninstall(un.dataset.pipUninstall);
     });
     $('#apps-check').addEventListener('click', checkDesktopAppsOutdated);
+    $('#apps-history-btn').addEventListener('click', openCleanRecoveryModal);
     $('#apps-table-body').addEventListener('click', (e) => {
       const up = e.target.closest('[data-app-upgrade]');
       if (up) { beginDesktopAppUpgrade(up.dataset.appUpgrade); return; }
@@ -3580,9 +4203,23 @@
 
   function switchView(view) {
     const prevView = state.view;
-    if (prevView === 'clean' && view !== 'clean' && state.clean.scanning) {
-      call('cleanCancelScan').catch(() => {});
-      state.clean.scanning = false;
+    if (prevView === 'clean' && view !== 'clean') {
+      if (state.clean.scanning) {
+        call('cleanCancelScan').catch(() => {});
+        state.clean.scanning = false;
+      }
+      if (state.clean.git.scanning) {
+        call('cancelGitScan').catch(() => {});
+        state.clean.git.scanning = false;
+      }
+    }
+    if (prevView === 'apps' && view !== 'apps' && state.apps.sizing) {
+      call('cancelDesktopSizes').catch(() => {});
+      state.apps.sizing = false;
+    }
+    if ((prevView === 'list' || prevView === 'cluster') && view !== 'list' && view !== 'cluster' && state.sizing) {
+      call('cancelBrewSizes').catch(() => {});
+      state.sizing = false;
     }
     state.view = view;
     $$('#view-switch button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
@@ -3611,8 +4248,8 @@
     if (view === 'apps' && !state.apps.loaded) {
       loadDesktopApps();
     }
-    if (view === 'clean' && !state.clean.loaded) {
-      loadCleanScan();
+    if (view === 'clean' && ((state.clean.cat === 'git' && !state.clean.git.loaded) || (state.clean.cat !== 'git' && !state.clean.loaded))) {
+      loadCleanActiveTab();
     }
     if (view === 'docker' && !state.docker.loaded) {
       loadDockerOverview();

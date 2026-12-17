@@ -382,7 +382,7 @@ extension CleanSafetyGuard {
 
     private func collectMountedDiskImagePathsBounded(timeout: TimeInterval) -> Set<String> {
         var mounted = Set<String>()
-        guard let res = try? BrewCore.shared.runTool("/usr/bin/hdiutil", ["info", "-plist"], timeout: timeout),
+        guard let res = try? ProcessRunner.shared.runTool("/usr/bin/hdiutil", ["info", "-plist"], timeout: timeout),
               res.succeeded,
               let data = res.stdout.data(using: .utf8),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -400,7 +400,7 @@ extension CleanSafetyGuard {
     }
 
     private func isSpotlightHealthyBounded(timeout: TimeInterval) -> Bool {
-        guard let res = try? BrewCore.shared.runTool("/usr/bin/mdfind", ["kMDItemCFBundleIdentifier == 'com.apple.finder'"], timeout: timeout),
+        guard let res = try? ProcessRunner.shared.runTool("/usr/bin/mdfind", ["kMDItemCFBundleIdentifier == 'com.apple.finder'"], timeout: timeout),
               res.succeeded else {
             return false
         }

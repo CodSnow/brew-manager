@@ -282,8 +282,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             resolve(id, ["ok": true])
         case "cleanListChildren":
             performCleanListChildren(id: id, args: args)
+        case "cleanResolveIcons":
+            performCleanResolveIcons(id: id, args: args)
         case "cleanExecute":
             performCleanExecute(id: id, args: args)
+        case "cleanRefreshItems":
+            performCleanRefreshItems(id: id, args: args)
         case "cleanPrecheckRunning":
             performCleanPrecheckRunning(id: id, args: args)
         case "cleanQuitApps":
@@ -296,6 +300,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             performCleanPurgeQuarantine(id: id, args: args)
         case "cleanFirstAidRepair":
             performCleanFirstAidRepair(id: id, args: args)
+        case "gitScan":
+            performGitScan(id: id, args: args)
+        case "cancelGitScan":
+            GitCore.shared.cancelCurrentScan()
+            resolve(id, ["ok": true])
+        case "gitAddFolder":
+            performGitAddFolder(id: id)
+        case "gitRemoveFolder":
+            performGitRemoveFolder(id: id, args: args)
+        case "gitClean":
+            performGitClean(id: id, args: args)
         case "dockerOverview":
             performDockerOverview(id: id)
         case "dockerStartApp":
@@ -532,7 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                     BrewCore.shared.caskroom,
                     BrewCore.shared.cacheDir
                 ])
-                self.done(id, code)
+                self.done(id, Int32(code))
                 self.resolve(id, ["code": code])
             }
         )
@@ -576,7 +591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                     BrewCore.shared.caskroom,
                     BrewCore.shared.cacheDir
                 ])
-                self.done(id, code)
+                self.done(id, Int32(code))
                 self.resolve(id, ["code": code])
             }
         )
@@ -607,6 +622,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self?.stream(id, ["line": line])
         }, completion: { [weak self] code in
             guard let self else { return }
+            CleanScanCache.shared.invalidatePaths([
+                NSHomeDirectory() + "/.npm/_npx",
+                NSHomeDirectory() + "/.npm/_npx/" + hash
+            ])
             self.done(id, code)
             self.resolve(id, ["code": code])
         })
@@ -617,6 +636,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self?.stream(id, ["line": line])
         }, completion: { [weak self] code in
             guard let self else { return }
+            CleanScanCache.shared.invalidatePaths([
+                NSHomeDirectory() + "/.npm/_cacache"
+            ])
             self.done(id, code)
             self.resolve(id, ["code": code])
         })
@@ -632,6 +654,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self?.stream(id, ["line": line])
         }, completion: { [weak self] code in
             guard let self else { return }
+            CleanScanCache.shared.invalidatePaths([
+                toolData.dataDir,
+                NSHomeDirectory() + "/.gitnexus"
+            ])
             self.done(id, code)
             self.resolve(id, ["code": code])
         })
@@ -891,6 +917,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self?.stream(id, ["line": line])
         }, completion: { [weak self] code in
             guard let self else { return }
+            CleanScanCache.shared.invalidatePaths([
+                app.path,
+                "/Applications",
+                NSHomeDirectory() + "/Applications",
+                BrewCore.shared.cacheDir
+            ])
             self.done(id, code)
             self.resolve(id, ["code": code])
         })
@@ -901,9 +933,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func performCleanScan(id: String, args: [String: Any] = [:]) {
         let brewSnap = snapshot
         let includeDownloads = args["includeDownloads"] as? Bool ?? false
+        let workspaceRoots = (args["workspaceRoots"] as? [String]) ?? []
+        let enabledPlugins = (args["enabledPlugins"] as? [String]).map { Set($0) }
         CleanCore.shared.scanProgressive(
             brewSnapshot: brewSnap,
             includeDownloads: includeDownloads,
+            workspaceRoots: workspaceRoots,
+            enabledPlugins: enabledPlugins,
             onEvent: { [weak self] event in
                 guard let self else { return }
                 if let payload = Self.toJSONable(event) as? [String: Any] {
@@ -930,6 +966,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let self else { return }
             let children = CleanCore.shared.listChildrenFast(parentId: parentId)
             self.resolve(id, ["children": Self.toJSONable(children)])
+        }
+    }
+
+    private func performCleanResolveIcons(id: String, args: [String: Any]) {
+        let appIds = args["appIds"] as? [String] ?? []
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let icons = CleanCore.shared.resolveMissingIcons(appIds: appIds)
+            self.resolve(id, ["icons": icons])
         }
     }
 
@@ -962,10 +1007,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             },
             completion: { [weak self] code, batchId in
                 guard let self else { return }
-                self.done(id, code)
+                self.done(id, Int32(code))
                 self.resolve(id, ["code": code, "batchId": batchId ?? ""])
             }
         )
+    }
+
+    private func performCleanRefreshItems(id: String, args: [String: Any]) {
+        let ids = (args["ids"] as? [String]) ?? []
+        let expandedIds = (args["expandedIds"] as? [String]) ?? []
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let result = CleanCore.shared.refreshItems(ids: ids, expandedIds: expandedIds)
+            self.resolve(id, Self.toJSONable(result))
+        }
     }
 
     private func performCleanPrecheckRunning(id: String, args: [String: Any]) {
@@ -1015,6 +1070,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                     self?.stream(id, ["line": line])
                 }
             )
+            CleanScanCache.shared.invalidatePaths([
+                "/Applications",
+                NSHomeDirectory() + "/Applications"
+            ])
             self.done(id, result.failedCount == 0 ? 0 : 1)
             self.resolve(id, Self.toJSONable(result))
         }
@@ -1068,6 +1127,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self.done(id, result.permissionIssues.isEmpty ? 0 : 1)
             self.resolve(id, Self.toJSONable(result))
         }
+    }
+
+    // MARK: - Git 仓库缓存清理
+
+    private func performGitScan(id: String, args: [String: Any]) {
+        let force = args["force"] as? Bool ?? false
+        GitCore.shared.scanProgressive(
+            force: force,
+            onEvent: { [weak self] event in
+                guard let self else { return }
+                if let payload = Self.toJSONable(event) as? [String: Any] {
+                    self.stream(id, payload)
+                }
+            },
+            completion: { [weak self] overview, cancelled in
+                guard let self else { return }
+                if cancelled || overview == nil {
+                    self.resolve(id, ["cancelled": true])
+                    return
+                }
+                self.resolve(id, Self.toJSONable(overview!))
+            }
+        )
+    }
+
+    private func performGitAddFolder(id: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let panel = NSOpenPanel()
+            panel.title = "选择包含 Git 项目的目录"
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = true
+            panel.canCreateDirectories = false
+            panel.beginSheetModal(for: self.window) { response in
+                guard response == .OK else {
+                    self.resolve(id, ["cancelled": true])
+                    return
+                }
+                let picked = panel.urls.map { $0.path }
+                let updated = GitCore.shared.addCustomFolders(picked)
+                self.resolve(id, ["customFolders": updated])
+            }
+        }
+    }
+
+    private func performGitRemoveFolder(id: String, args: [String: Any]) {
+        guard let path = args["path"] as? String else {
+            reject(id, "参数缺失")
+            return
+        }
+        let updated = GitCore.shared.removeCustomFolder(path)
+        resolve(id, ["customFolders": updated])
+    }
+
+    private func performGitClean(id: String, args: [String: Any]) {
+        let repoPaths = (args["repoPaths"] as? [String]) ?? []
+        let timeRange = (args["timeRange"] as? String) ?? "30d"
+        let cleanMode = (args["cleanMode"] as? String) ?? "gc"
+        guard !repoPaths.isEmpty else {
+            reject(id, "未选中任何 Git 仓库")
+            return
+        }
+        GitCore.shared.cleanRepos(
+            repoPaths: repoPaths,
+            timeRange: timeRange,
+            cleanMode: cleanMode,
+            onLine: { [weak self] line in
+                self?.stream(id, ["line": line])
+            },
+            completion: { [weak self] code, freed in
+                guard let self else { return }
+                self.done(id, Int32(code))
+                self.resolve(id, ["code": code, "freedBytes": freed])
+            }
+        )
     }
 
     // MARK: - Docker
@@ -1142,7 +1277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                     BrewCore.shared.caskroom,
                     BrewCore.shared.cacheDir
                 ])
-                self.done(id, code)
+                self.done(id, Int32(code))
                 self.resolve(id, ["code": code])
             }
         )
@@ -1159,7 +1294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                     BrewCore.shared.caskroom,
                     BrewCore.shared.cacheDir
                 ])
-                self.done(id, code)
+                self.done(id, Int32(code))
                 self.resolve(id, ["code": code])
             }
         )

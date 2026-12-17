@@ -360,35 +360,47 @@ final class Scanner {
         return (base as NSString).appendingPathComponent(rel)
     }
 
-    /// 渲染应用图标为 128px PNG 的 base64 data URL；128px 保证 44px 展示在 Retina 下依旧清晰
-    static func iconDataURL(forAppPath path: String) -> String? {
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
-        let renderIcon: () -> String? = {
-            let sourceIcon = NSWorkspace.shared.icon(forFile: path)
-            guard let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: 128,
-                pixelsHigh: 128,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0
-            ) else { return nil }
-            rep.size = NSSize(width: 128, height: 128)
-            NSGraphicsContext.saveGraphicsState()
-            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
-                NSGraphicsContext.current = ctx
-                sourceIcon.draw(in: NSRect(x: 0, y: 0, width: 128, height: 128))
-                ctx.flushGraphics()
+    /// 渲染应用图标为指定像素边长的 PNG base64 data URL（默认 128px 保证 44px Retina 清晰，列表 24px 可用 48px）
+    static func iconDataURL(forAppPath path: String, size: Int = 128) -> String? {
+        return iconDataURLs(forAppPaths: [path], size: size)[path]
+    }
+
+    /// 批量渲染应用图标（单次主线程切换，避免逐个 DispatchQueue.main.sync 阻塞）
+    static func iconDataURLs(forAppPaths paths: [String], size: Int = 128) -> [String: String] {
+        let existing = Array(Set(paths)).filter { FileManager.default.fileExists(atPath: $0) }
+        guard !existing.isEmpty else { return [:] }
+        let px = max(16, size)
+        let renderBatch: () -> [String: String] = {
+            var out: [String: String] = [:]
+            for path in existing {
+                let sourceIcon = NSWorkspace.shared.icon(forFile: path)
+                guard let rep = NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: px,
+                    pixelsHigh: px,
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                ) else { continue }
+                rep.size = NSSize(width: px, height: px)
+                NSGraphicsContext.saveGraphicsState()
+                if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                    NSGraphicsContext.current = ctx
+                    sourceIcon.draw(in: NSRect(x: 0, y: 0, width: px, height: px))
+                    ctx.flushGraphics()
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    out[path] = "data:image/png;base64," + png.base64EncodedString()
+                }
             }
-            NSGraphicsContext.restoreGraphicsState()
-            guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
-            return "data:image/png;base64," + png.base64EncodedString()
+            return out
         }
-        return Thread.isMainThread ? renderIcon() : DispatchQueue.main.sync(execute: renderIcon)
+        return Thread.isMainThread ? renderBatch() : DispatchQueue.main.sync(execute: renderBatch)
     }
 
     /// 从收据读取实际安装位置（volume + location）

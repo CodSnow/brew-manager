@@ -73,6 +73,59 @@ final class CleanQuarantineManager {
         )
     }
 
+    /// 计算隔离区存储路径（同卷 APFS 原子迁移目标）
+    func quarantineDestination(batchId: String, originalPath: String, entryId: String) -> String {
+        let cleanOrig = URL(fileURLWithPath: originalPath).standardizedFileURL.path
+        let homePrefix = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path + "/"
+        let relPath = cleanOrig.hasPrefix(homePrefix)
+            ? String(cleanOrig.dropFirst(homePrefix.count))
+            : String(cleanOrig.drop(while: { $0 == "/" }))
+        let batchDir = (quarantineRoot as NSString).appendingPathComponent(batchId)
+        var dest = (batchDir as NSString).appendingPathComponent(relPath)
+        if fm.fileExists(atPath: dest) {
+            dest = "\(dest).\(entryId.prefix(6))"
+        }
+        return dest
+    }
+
+    /// 捕获指定路径当前的 POSIX 元数据并构建事务记录（供提权移动后直接入账）
+    func captureTransactionMetadata(
+        originalPath: String,
+        storedPath: String,
+        itemId: String,
+        appId: String?,
+        appName: String?,
+        category: String,
+        storageMode: CleanStorageMode,
+        size: Int64
+    ) -> CleanTransactionItem {
+        let cleanOrig = URL(fileURLWithPath: originalPath).standardizedFileURL.path
+        let parentDir = (cleanOrig as NSString).deletingLastPathComponent
+        var st = stat()
+        let exists = lstat(cleanOrig, &st) == 0
+        let wasDir = exists && ((st.st_mode & S_IFMT) == S_IFDIR)
+        let perms = exists ? Int(st.st_mode & 0o7777) : (wasDir ? 0o755 : 0o644)
+        var parentSt = stat()
+        let parentPerms = (lstat(parentDir, &parentSt) == 0) ? Int(parentSt.st_mode & 0o7777) : 0o755
+        return CleanTransactionItem(
+            entryId: UUID().uuidString.lowercased(),
+            itemId: itemId,
+            appId: appId,
+            appName: appName,
+            category: category,
+            originalPath: cleanOrig,
+            parentDirectory: parentDir,
+            storedPath: storedPath,
+            storageMode: storageMode,
+            size: size,
+            wasDirectory: wasDir,
+            posixPermissions: perms,
+            parentPermissions: parentPerms,
+            status: "active",
+            restoredAt: nil
+        )
+    }
+
     /// 事务化移入隔离区或废纸篓：完整捕获原 POSIX 权限、父目录权限与真实目标路径
     func stageEntry(
         batchId: String,
@@ -84,6 +137,7 @@ final class CleanQuarantineManager {
         size: Int64,
         storageMode: CleanStorageMode
     ) throws -> CleanTransactionItem {
+        ensureBaseDirs()
         let cleanOrig = URL(fileURLWithPath: originalPath).standardizedFileURL.path
         let parentDir = (cleanOrig as NSString).deletingLastPathComponent
 
@@ -102,16 +156,7 @@ final class CleanQuarantineManager {
 
         switch storageMode {
         case .quarantine:
-            let homePrefix = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path + "/"
-            let relPath = cleanOrig.hasPrefix(homePrefix)
-                ? String(cleanOrig.dropFirst(homePrefix.count))
-                : String(cleanOrig.drop(while: { $0 == "/" }))
-            let batchDir = (quarantineRoot as NSString).appendingPathComponent(batchId)
-            var dest = (batchDir as NSString).appendingPathComponent(relPath)
-            // 若同批次中出现路径重名，追加短随机后缀避免覆盖
-            if fm.fileExists(atPath: dest) {
-                dest = "\(dest).\(entryId.prefix(6))"
-            }
+            let dest = quarantineDestination(batchId: batchId, originalPath: cleanOrig, entryId: entryId)
             let destParent = (dest as NSString).deletingLastPathComponent
             try fm.createDirectory(atPath: destParent, withIntermediateDirectories: true)
             // 同卷 APFS 原子重命名（零物理块拷贝、保留全部扩展属性与权限）
@@ -261,17 +306,37 @@ final class CleanQuarantineManager {
                 do {
                     // 1. 先确保父目录骨架存在并恢复权限
                     if !fm.fileExists(atPath: entry.parentDirectory) {
-                        try fm.createDirectory(
-                            atPath: entry.parentDirectory,
-                            withIntermediateDirectories: true,
-                            attributes: [.posixPermissions: entry.parentPermissions]
-                        )
+                        do {
+                            try fm.createDirectory(
+                                atPath: entry.parentDirectory,
+                                withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: entry.parentPermissions]
+                            )
+                        } catch {
+                            _ = Self.adminMove(from: nil, to: nil, ensureDir: entry.parentDirectory, chmodOctal: nil)
+                        }
                     }
 
-                    // 2. 目标路径为空：直接 O(1) 原子迁回
+                    // 2. 目标路径为空：直接 O(1) 原子迁回（权限不足时自动尝试管理员提权迁回，如 /Applications/*.app）
                     if !fm.fileExists(atPath: entry.originalPath) {
-                        try fm.moveItem(atPath: entry.storedPath, toPath: entry.originalPath)
-                        try? fm.setAttributes([.posixPermissions: entry.posixPermissions], ofItemAtPath: entry.originalPath)
+                        do {
+                            try fm.moveItem(atPath: entry.storedPath, toPath: entry.originalPath)
+                            try? fm.setAttributes([.posixPermissions: entry.posixPermissions], ofItemAtPath: entry.originalPath)
+                        } catch {
+                            let ok = Self.adminMove(
+                                from: entry.storedPath,
+                                to: entry.originalPath,
+                                ensureDir: entry.parentDirectory,
+                                chmodOctal: String(entry.posixPermissions, radix: 8)
+                            )
+                            if !ok { throw error }
+                        }
+                        if entry.originalPath.lowercased().hasSuffix(".app") {
+                            let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+                            if fm.isExecutableFile(atPath: lsregister) {
+                                _ = try? ProcessRunner.shared.runTool(lsregister, ["-f", entry.originalPath], timeout: 10)
+                            }
+                        }
                         entry.status = "restored"
                         entry.restoredAt = Date().timeIntervalSince1970
                         restored += 1
@@ -290,10 +355,17 @@ final class CleanQuarantineManager {
                         case .safeMerge:
                             if entry.wasDirectory {
                                 let mergedFiles = try mergeDirectoryMissingOnly(from: entry.storedPath, into: entry.originalPath)
+                                let hasLeftover = (try? fm.subpathsOfDirectory(atPath: entry.storedPath).contains { sub in
+                                    var isDir: ObjCBool = false
+                                    let p = (entry.storedPath as NSString).appendingPathComponent(sub)
+                                    return fm.fileExists(atPath: p, isDirectory: &isDir) && !isDir.boolValue
+                                }) ?? false
                                 entry.status = "restored"
                                 entry.restoredAt = Date().timeIntervalSince1970
                                 merged += 1
-                                let msg = "✓ 已安全合并补缺（补回 \(mergedFiles) 项，保留应用新建文件）：\(entry.originalPath)"
+                                let msg = hasLeftover
+                                    ? "✓ 已安全合并补缺（补回 \(mergedFiles) 项，冲突旧文件仍保留于隔离区以防丢失）：\(entry.originalPath)"
+                                    : "✓ 已安全合并补缺（补回 \(mergedFiles) 项，保留应用新建文件）：\(entry.originalPath)"
                                 messages.append(msg)
                                 onLine(msg)
                             } else {
@@ -336,7 +408,14 @@ final class CleanQuarantineManager {
                 batch.status = "restored"
                 if batch.storageMode == .quarantine {
                     let batchDir = (quarantineRoot as NSString).appendingPathComponent(batch.batchId)
-                    try? fm.removeItem(atPath: batchDir)
+                    let hasRemainingFiles = (try? fm.subpathsOfDirectory(atPath: batchDir).contains { sub in
+                        var isDir: ObjCBool = false
+                        let p = (batchDir as NSString).appendingPathComponent(sub)
+                        return fm.fileExists(atPath: p, isDirectory: &isDir) && !isDir.boolValue
+                    }) ?? false
+                    if !hasRemainingFiles {
+                        try? fm.removeItem(atPath: batchDir)
+                    }
                 }
             } else if restored > 0 || merged > 0 {
                 batch.status = "partial_restored"
@@ -576,5 +655,39 @@ final class CleanQuarantineManager {
             }
         }
         return result.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    private static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    @discardableResult
+    private static func adminMove(from src: String?, to dst: String?, ensureDir: String?, chmodOctal: String?) -> Bool {
+        var cmds: [String] = []
+        if let ensureDir, !ensureDir.isEmpty {
+            cmds.append("mkdir -p \(shellQuote(ensureDir))")
+        }
+        if let src, let dst {
+            cmds.append("mv \(shellQuote(src)) \(shellQuote(dst))")
+            if let chmodOctal, !chmodOctal.isEmpty {
+                cmds.append("chmod \(chmodOctal) \(shellQuote(dst)) 2>/dev/null || true")
+            }
+        }
+        guard !cmds.isEmpty else { return false }
+        let script = cmds.joined(separator: " && ")
+        let escaped = script
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let osa = "do shell script \"\(escaped)\" with administrator privileges"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", osa]
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 }
