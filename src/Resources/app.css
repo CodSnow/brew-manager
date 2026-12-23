@@ -357,12 +357,157 @@ button {
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* ---------- 统计卡 ---------- */
-#stats {
+/* ---------- 左侧固定概览卡 & 关于入口 ---------- */
+.sidebar-stats-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  padding: 10px 6px 8px;
+}
+
+.sidebar-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sidebar-stats .stat-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 9px 11px;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+
+.sidebar-stats .stat-card.clickable {
+  cursor: pointer;
+}
+
+.sidebar-stats .stat-card.clickable:hover {
+  border-color: var(--accent, #007aff);
+  transform: translateY(-1px);
+}
+
+/* ---------- 各菜单专属顶部概览条 ---------- */
+.view-overview-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
-  padding: 0 20px 14px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 16px 2px;
+}
+
+.mini-stat {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mini-stat-label {
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.mini-stat-val {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.mini-stat-sub {
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-stats .stat-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sidebar-stats .stat-label {
+  font-size: 11px;
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.sidebar-stats .stat-value {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin-top: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-stats .stat-foot {
+  font-size: 10.5px;
+  color: var(--text-3);
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 按包视图筛选条 ---------- */
+.list-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-soft);
+}
+
+.list-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.list-filter-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.list-filter-pill.active {
+  background: var(--accent, #2563eb);
+  border-color: var(--accent, #2563eb);
+  color: #fff;
+}
+
+.list-filter-pill .pill-cnt {
+  font-size: 10.5px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+#stats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .stat-card {
@@ -2606,4 +2751,355 @@ button {
 
 .docker-row:hover {
   background: var(--hover);
+}
+
+/* ---------- 内存管理视图 ---------- */
+#memory-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mem-dashboard {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.mem-dash-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 11px 14px;
+  box-shadow: var(--shadow-sm);
+}
+
+.mem-dash-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.mem-dash-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mem-free-label {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.mem-pressure-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.mem-pressure-pill.pressure-normal { background: var(--green-soft); color: var(--green); }
+.mem-pressure-pill.pressure-warn { background: var(--orange-soft); color: var(--orange); }
+.mem-pressure-pill.pressure-critical { background: rgba(215, 0, 21, 0.14); color: var(--red); }
+
+.mem-bar {
+  height: 11px;
+  border-radius: 6px;
+  background: var(--bg);
+  overflow: hidden;
+  display: flex;
+  border: 1px solid var(--border);
+}
+
+.mem-seg-app { background: var(--accent); transition: width 0.3s ease; }
+.mem-seg-wired { background: var(--orange); transition: width 0.3s ease; }
+.mem-seg-comp { background: #8944ab; transition: width 0.3s ease; }
+.mem-seg-cached { background: #0071a4; opacity: 0.78; transition: width 0.3s ease; }
+
+.mem-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 9px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.mem-legend-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mem-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.mem-spark-wrap {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.mem-spark-svg {
+  width: 100%;
+  height: 46px;
+  display: block;
+}
+
+.mem-spark-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-2);
+  margin-top: 4px;
+}
+
+.mem-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 16px;
+  background: var(--panel-soft);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.mem-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mem-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mem-mode-switch {
+  display: inline-flex;
+  background: var(--bg);
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+}
+
+.mem-mode-switch button {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mem-mode-switch button.active {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+
+.mem-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mem-table-head,
+.mem-row {
+  display: grid;
+  grid-template-columns: 32px minmax(220px, 1.8fr) 74px 115px 72px 116px 156px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+}
+
+.mem-table-head {
+  height: 34px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  border-bottom: 1px solid var(--border-strong);
+  background: var(--panel-soft);
+}
+
+.mem-table-head .num,
+.mem-row .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.mem-table-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--panel);
+}
+
+.mem-row {
+  min-height: 44px;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.1s ease;
+}
+
+.mem-row:hover {
+  background: var(--hover);
+}
+
+.mem-row.selected {
+  background: var(--selected);
+}
+
+.mem-row.child-row {
+  background: var(--panel-soft);
+  min-height: 38px;
+}
+
+.mem-proc-cell {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.mem-expand-btn {
+  width: 18px;
+  height: 18px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.mem-expand-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.mem-app-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.mem-app-fallback {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.mem-proc-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.mem-proc-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mem-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 5px;
+  width: fit-content;
+}
+.mem-badge.l0 { background: var(--green-soft); color: var(--green); }
+.mem-badge.l1 { background: var(--orange-soft); color: var(--orange); }
+.mem-badge.l2 { background: rgba(255, 149, 0, 0.22); color: var(--orange); }
+.mem-badge.l3 { background: rgba(215, 0, 21, 0.12); color: var(--red); }
+
+.mem-row-ops {
+  display: flex;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.mem-bottom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 16px;
+  background: var(--panel);
+  border-top: 1px solid var(--border-strong);
+}
+
+.mem-bottom-info {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.mem-bottom-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.recovery-app-group {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 8px;
+  overflow: hidden;
+  background: var(--panel);
+}
+
+.recovery-app-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  background: var(--panel-soft);
+  border-bottom: 1px solid var(--border);
+}
+
+.recovery-app-items {
+  padding: 2px 6px;
+}
+
+.pip-op-btn.primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+/* 视口外跳过布局绘制，降低长列表 WebContent 内存占用 */
+.row, .clean-row, .mem-row, .app-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 46px;
 }

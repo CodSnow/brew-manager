@@ -110,21 +110,19 @@ final class DesktopAppCore {
 
         let lock = NSLock()
         var results: [DesktopAppInfo] = []
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 8
-        queue.qualityOfService = .userInitiated
+        let scanGroup = DispatchGroup()
 
         let selfBundlePath = Bundle.main.bundleURL.standardizedFileURL.path.lowercased()
 
         for path in appPaths {
-            queue.addOperation {
+            SharedScanPool.shared.enqueue({
                 guard let info = self.readAppInfo(at: path, selfBundlePath: selfBundlePath, cached: previousCache[path]) else { return }
                 lock.lock()
                 results.append(info)
                 lock.unlock()
-            }
+            }, group: scanGroup)
         }
-        queue.waitUntilAllOperationsAreFinished()
+        scanGroup.wait()
 
         return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
@@ -2427,14 +2425,10 @@ extension DesktopAppCore {
         var sizes = [Int64](repeating: 0, count: snapshot.count)
         let lock = NSLock()
 
-        let pool = OperationQueue()
-        pool.name = "com.brewmanager.desktop.artifactsize"
-        pool.maxConcurrentOperationCount = 5
-        pool.qualityOfService = .userInitiated
+        let scanGroup = DispatchGroup()
 
         for (idx, item) in snapshot.enumerated() where item.kind != "pkg-receipt" {
-            pool.addOperation {
-                FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+            SharedScanPool.shared.enqueue({
                 let sz = FastAPFSScanner.shared.fastDirectorySize(
                     at: item.path,
                     token: nil,
@@ -2445,9 +2439,9 @@ extension DesktopAppCore {
                 lock.lock()
                 sizes[idx] = sz
                 lock.unlock()
-            }
+            }, group: scanGroup)
         }
-        pool.waitUntilAllOperationsAreFinished()
+        scanGroup.wait()
 
         for i in items.indices where items[i].kind != "pkg-receipt" {
             items[i].size = sizes[i]

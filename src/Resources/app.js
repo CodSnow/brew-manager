@@ -14,6 +14,7 @@
     apps: { list: [], loaded: false, checking: false, hasMas: false, sort: { key: 'size', dir: 'desc' } },
     clean: { items: [], selected: new Set(), expanded: new Set(), appExpanded: new Set(), children: {}, childSelected: {}, cat: 'all', dlType: 'all', storageMode: 'quarantine', loaded: false, sort: { key: 'size', dir: 'desc' }, brewSkipped: [], git: { repos: [], selected: new Set(), range: 'all', loaded: false, defaultFolders: [], customFolders: [], totalGitSize: 0, scanDurationMs: 0 } },
     docker: { overview: null, loaded: false, tab: 'images', imgSort: { key: 'size', dir: 'desc' }, ctrSort: { key: 'size', dir: 'desc' }, volSort: { key: 'size', dir: 'desc' } },
+    memory: { snapshot: null, loaded: false, mode: 'apps', filter: 'all', sort: { key: 'mem', dir: 'desc' }, expanded: new Set(), selected: new Set(), history: [], paused: false, timer: null, loading: false },
     filter: 'all',
     query: '',
     sort: { key: 'size', dir: 'desc' },
@@ -87,6 +88,80 @@
     $('#status-text').textContent = text;
     const dot = $('#status-dot');
     dot.className = 'status-dot' + (mode ? ` ${mode}` : '');
+  }
+
+  // 有界环形日志缓冲（上限 1000 行 + rAF 合帧渲染，防高频刷屏撑爆 WebContent）
+  function createBoundedLogAppender(logView, maxLines = 1000) {
+    const queue = [];
+    let rafId = 0;
+    const bufObj = {
+      clear() {
+        queue.length = 0;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        if (logView) logView.innerHTML = '';
+      }
+    };
+    window.__activeLogBuffer = bufObj;
+
+    const flush = () => {
+      rafId = 0;
+      if (!logView || !queue.length) return;
+      const frag = document.createDocumentFragment();
+      while (queue.length) {
+        const { text, cls } = queue.shift();
+        const line = document.createElement('div');
+        line.className = 'log-line' + (cls ? ` ${cls}` : '');
+        line.textContent = text;
+        frag.appendChild(line);
+      }
+      logView.appendChild(frag);
+      while (logView.childElementCount > maxLines && logView.firstElementChild) {
+        logView.firstElementChild.remove();
+      }
+      logView.scrollTop = logView.scrollHeight;
+    };
+
+    const pushLine = (text, cls) => {
+      if (!text) return;
+      queue.push({ text, cls: cls || '' });
+      if (queue.length > maxLines) queue.splice(0, queue.length - maxLines);
+      if (!rafId) rafId = requestAnimationFrame(flush);
+    };
+
+    pushLine.pushPayload = (payload, classify) => {
+      if (!payload) return;
+      const arr = Array.isArray(payload.lines) ? payload.lines : (payload.line ? [payload.line] : []);
+      for (const l of arr) {
+        const cls = classify ? classify(l) : '';
+        pushLine(l, cls);
+      }
+    };
+    return pushLine;
+  }
+
+  // 轻量虚拟列表渲染器（overscan = 8，DOM 常驻 <= 40 行）
+  function createVirtualList({ container, rowHeight = 46, overscan = 8, renderRow }) {
+    let items = [];
+    const onScroll = () => render();
+    container.addEventListener('scroll', onScroll, { passive: true });
+    const render = () => {
+      const total = items.length;
+      const viewH = container.clientHeight || 600;
+      const scrollTop = container.scrollTop || 0;
+      const start = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
+      const visibleCount = Math.min(40, Math.ceil(viewH / rowHeight) + overscan * 2);
+      const end = Math.min(total, start + visibleCount);
+      const topPad = start * rowHeight;
+      const botPad = Math.max(0, (total - end) * rowHeight);
+      let html = `<div style="height:${topPad}px"></div>`;
+      for (let i = start; i < end; i++) html += renderRow(items[i], i);
+      html += `<div style="height:${botPad}px"></div>`;
+      container.innerHTML = html;
+    };
+    return {
+      setItems(next) { items = next || []; render(); },
+      destroy() { container.removeEventListener('scroll', onScroll); items = []; container.innerHTML = ''; }
+    };
   }
 
   function sortList(list, sortState, getters) {
@@ -389,18 +464,83 @@
   }
 
   function renderOverview() {
-    const o = state.overview;
-    $('#stat-total').textContent = fmtBytes(o.totalSize || 0);
-    $('#stat-total-foot').textContent = `Cellar ${fmtBytes(o.cellarSize || 0)} · Caskroom ${fmtBytes(o.caskroomSize || 0)}`;
-    $('#stat-count').textContent = `${(o.formulaCount || 0) + (o.caskCount || 0)}`;
-    $('#stat-count-foot').textContent = `${o.formulaCount || 0} formula · ${o.caskCount || 0} cask`;
-    $('#stat-outdated').textContent = `${o.outdatedCount || 0}`;
-    $('#stat-cache').textContent = fmtBytes(o.cacheSize || 0);
+    const o = state.overview || {};
+    const brewCount = (o.formulaCount || 0) + (o.caskCount || 0);
+    const brewSize = o.totalSize || 0;
+    const brewCache = o.cacheSize || 0;
 
-    $('#meta-version').textContent = (o.brewVersion || '—').replace(/^Homebrew\s*/, '');
-    $('#meta-prefix').textContent = o.prefix || '—';
-    $('#meta-prefix').title = o.prefix || '';
-    $('#brand-sub').textContent = o.prefix ? `Homebrew @ ${o.prefix}` : 'Homebrew 管理器';
+    // 1. 左侧「全局纵览」（桌面应用 + Homebrew + 各模块空间汇总）
+    const appsList = state.apps.list || [];
+    const appsCount = appsList.length;
+    const appsKnown = state.apps.loaded || appsCount > 0;
+    const appsMeasuredBytes = appsList.reduce((sum, a) => sum + (a.size && a.size > 0 ? a.size : 0), 0);
+    const totalAppsCount = appsCount + brewCount;
+
+    const dockerObj = state.docker.overview;
+    const dockerBytes = dockerObj && dockerObj.running
+      ? ((dockerObj.imagesSize || 0) + (dockerObj.containersSize || 0) + (dockerObj.buildCacheSize || 0))
+      : 0;
+    const npmBytes = state.npm.overview ? ((state.npm.overview.npxTotal || 0) + (state.npm.overview.cacacheSize || 0)) : 0;
+    const globalBytes = brewSize + appsMeasuredBytes + dockerBytes + npmBytes;
+
+    $('#stat-global-apps').textContent = (appsKnown || state.packages.length) ? `${totalAppsCount}` : '—';
+    $('#stat-global-apps-foot').textContent = appsKnown
+      ? `桌面 ${appsCount} · Brew ${brewCount} (${o.formulaCount || 0}F/${o.caskCount || 0}C)`
+      : `Brew ${brewCount} (桌面应用扫描中…)`;
+
+    $('#stat-global-size').textContent = fmtBytes(globalBytes);
+    const sizeParts = [`Brew ${fmtBytes(brewSize)}`];
+    if (appsMeasuredBytes > 0) sizeParts.push(`桌面 ${fmtBytes(appsMeasuredBytes)}`);
+    if (dockerBytes > 0) sizeParts.push(`Docker ${fmtBytes(dockerBytes)}`);
+    if (npmBytes > 0) sizeParts.push(`npm ${fmtBytes(npmBytes)}`);
+    $('#stat-global-size-foot').textContent = sizeParts.join(' · ');
+
+    $('#stat-outdated').textContent = `${o.outdatedCount || 0}`;
+    $('#stat-outdated-foot').textContent = (o.outdatedCount || 0) > 0
+      ? 'Homebrew 软件包有新版本'
+      : '当前版本均已最新';
+
+    const cleanSafeBytes = state.clean.loaded
+      ? (state.clean.items || []).filter((it) => it.tier === 0).reduce((s, it) => s + Math.max(0, it.size || 0), 0)
+      : 0;
+    const cleanableTotal = state.clean.loaded ? (cleanSafeBytes + brewCache) : brewCache;
+    $('#stat-cleanable').textContent = fmtBytes(cleanableTotal);
+    $('#stat-cleanable-foot').textContent = state.clean.loaded
+      ? `安全可清 ${fmtBytes(cleanSafeBytes)} · Brew 缓存 ${fmtBytes(brewCache)}`
+      : `Brew 下载缓存 ${fmtBytes(brewCache)}（点开垃圾清理看全量）`;
+
+    // 2. 「按包」菜单专属 Homebrew 概览条
+    const brewTotalEl = $('#brew-stat-total');
+    if (brewTotalEl) {
+      brewTotalEl.textContent = fmtBytes(brewSize);
+      $('#brew-stat-total-foot').textContent = `Cellar ${fmtBytes(o.cellarSize || 0)} · Caskroom ${fmtBytes(o.caskroomSize || 0)}`;
+      $('#brew-stat-count').textContent = `${brewCount}`;
+      $('#brew-stat-count-foot').textContent = `${o.formulaCount || 0} formula · ${o.caskCount || 0} cask`;
+      $('#brew-stat-outdated').textContent = `${o.outdatedCount || 0}`;
+      $('#brew-stat-cache').textContent = fmtBytes(brewCache);
+    }
+
+    // 3. 「桌面应用」菜单专属概览条
+    const appsCountEl = $('#apps-stat-count');
+    if (appsCountEl) {
+      if (!appsKnown) {
+        appsCountEl.textContent = '—';
+        $('#apps-stat-direct').textContent = '—';
+        $('#apps-stat-store').textContent = '—';
+        $('#apps-stat-size').textContent = '—';
+      } else {
+        const directCnt = appsList.filter((a) => a.source !== 'appstore' && a.source !== 'sparkle').length;
+        const storeCnt = appsList.filter((a) => a.source === 'appstore').length;
+        const sparkleCnt = appsList.filter((a) => a.source === 'sparkle').length;
+        appsCountEl.textContent = `${appsCount}`;
+        $('#apps-stat-count-foot').textContent = `共识别 ${appsCount} 个非 Brew 桌面应用`;
+        $('#apps-stat-direct').textContent = `${directCnt}`;
+        $('#apps-stat-store').textContent = `${storeCnt + sparkleCnt}`;
+        $('#apps-stat-store-foot').textContent = `App Store ${storeCnt} · Sparkle ${sparkleCnt}`;
+        $('#apps-stat-size').textContent = appsMeasuredBytes > 0 ? fmtBytes(appsMeasuredBytes) : '点开计量';
+        $('#apps-stat-size-foot').textContent = appsMeasuredBytes > 0 ? '已统计应用包本体占用' : '切换到桌面应用自动统计体积';
+      }
+    }
   }
 
   function renderSidebar() {
@@ -773,23 +913,13 @@
     });
 
     const logView = $('#log-view');
-    const append = (text, cls) => {
-      const line = document.createElement('div');
-      line.className = 'log-line' + (cls ? ` ${cls}` : '');
-      line.textContent = text;
-      logView.appendChild(line);
-      logView.scrollTop = logView.scrollHeight;
-    };
+    const append = createBoundedLogAppender(logView, 1000);
 
     setStatus(`正在卸载 ${pkg.name}…`, 'busy');
 
     try {
       const result = await call('uninstall', { name: pkg.name, kind: pkg.kind }, (payload) => {
-        if (payload && payload.line) {
-          const isCmd = payload.line.startsWith('$ ');
-          const isErr = /error|Error|fail|Fail/.test(payload.line);
-          append(payload.line, isCmd ? 'cmd' : isErr ? 'err' : '');
-        }
+        append.pushPayload(payload, (l) => (l.startsWith('$ ') ? 'cmd' : /error|Error|fail|Fail/.test(l) ? 'err' : ''));
       });
 
       if (result.code === 0) {
@@ -1432,6 +1562,7 @@
       state.apps.hasMas = !!data.hasMas;
       state.apps.loaded = true;
       renderDesktopApps({ animateRemove });
+      renderOverview();
 
       const needSizeCount = state.apps.list.filter((a) => a.size == null || a.size < 0).length;
       if (needSizeCount > 0 || force) {
@@ -1464,6 +1595,7 @@
               }
             }
             renderDesktopApps();
+            renderOverview();
             setStatus(`桌面应用已就绪（共 ${state.apps.list.length} 个）`, 'ok');
           }
         });
@@ -1986,6 +2118,7 @@
         state.docker.overview = data;
         state.docker.loaded = true;
         renderDockerView({ animateRemove });
+        renderOverview();
         if (data.running) {
           setStatus(`Docker v${data.serverVersion} · ${data.imagesCount} 个镜像 · ${data.containersCount} 个容器`, 'ok');
         } else {
@@ -2234,6 +2367,7 @@
         const gitnexus = await call('npmGitnexusData');
         state.npm.data = gitnexus || [];
         renderNpmData({ animateRemove });
+        renderOverview();
         setStatus(`npm 缓存已就绪（${(data.npxEntries || []).length} 个 npx 缓存）`, 'ok');
       },
       onErrorFallback: (targetBody, err) => {
@@ -2619,6 +2753,7 @@
       case 'apps': return loadDesktopApps({ label: '正在刷新应用列表…', ...opts });
       case 'clean': return loadCleanActiveTab({ force: true, ...opts });
       case 'docker': return loadDockerOverview(opts);
+      case 'memory': return loadMemorySnapshot();
       default: return scan(opts);
     }
   }
@@ -2704,6 +2839,7 @@
         state.clean.children = {};
         state.clean.childSelected = {};
         renderCleanView({ animateRemove });
+        renderOverview();
         hydrateCleanIcons();
         const d = state.clean.diagnostics;
         const diagParts = [];
@@ -3747,18 +3883,64 @@
                 </div>
               </div>
               <div class="recovery-items">
-                ${(b.items || []).map((it) => `
-                  <div class="recovery-item">
-                    <div style="min-width:0;flex:1">
-                      <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(it.originalPath)}">${esc((it.appName ? `${it.appName} · ` : '') + (it.originalPath.split('/').pop() || it.itemId))}</div>
-                      <div class="apps-meta mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.originalPath.replace(/^\/Users\/[^/]+/, '~'))}</div>
-                    </div>
-                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
-                      <span class="apps-item-size">${fmtBytes(it.size || 0)}</span>
-                      ${it.status === 'restored' ? '<span class="badge green">已撤销</span>' : (it.status === 'purged' ? '<span class="badge gray">已释放</span>' : (it.storageMode !== 'cli' ? `<button class="pip-op-btn" data-rec-restore-item="${esc(it.entryId)}" data-rec-batch="${esc(b.batchId)}">撤销</button>` : '<span class="badge gray">CLI</span>'))}
-                    </div>
-                  </div>
-                `).join('')}
+                ${(() => {
+                  const renderSingleItem = (it) => `
+                    <div class="recovery-item">
+                      <div style="min-width:0;flex:1">
+                        <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(it.originalPath)}">${esc((it.appName ? `${it.appName} · ` : '') + (it.originalPath.split('/').pop() || it.itemId))}</div>
+                        <div class="apps-meta mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.originalPath.replace(/^\/Users\/[^/]+/, '~'))}</div>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                        <span class="apps-item-size">${fmtBytes(it.size || 0)}</span>
+                        ${it.status === 'restored' ? '<span class="badge green">已撤销</span>' : (it.status === 'purged' ? '<span class="badge gray">已释放</span>' : (it.storageMode !== 'cli' ? `<button class="pip-op-btn" data-rec-restore-item="${esc(it.entryId)}" data-rec-batch="${esc(b.batchId)}">撤销</button>` : '<span class="badge gray">CLI</span>'))}
+                      </div>
+                    </div>`;
+
+                  const groups = [];
+                  const groupByKey = new Map();
+                  for (const it of (b.items || [])) {
+                    const isApp = it.category === 'desktop-app' || Boolean(it.appId) || Boolean(it.appName);
+                    const gKey = isApp ? `app:${it.appId || it.appName}` : 'misc';
+                    if (!groupByKey.has(gKey)) {
+                      const g = { key: gKey, isApp, appName: it.appName || it.appId || '其他项目', appId: it.appId || '', items: [] };
+                      groupByKey.set(gKey, g);
+                      groups.push(g);
+                    }
+                    groupByKey.get(gKey).items.push(it);
+                  }
+
+                  return groups.map((g) => {
+                    if (!g.isApp) {
+                      return g.items.map(renderSingleItem).join('');
+                    }
+                    const totalGroupSize = g.items.reduce((sum, x) => sum + (x.size || 0), 0);
+                    const activeEntries = g.items.filter((x) => x.storageMode !== 'cli' && x.status === 'active');
+                    const entryIds = activeEntries.map((x) => x.entryId);
+                    const hasBundle = g.items.some((x) => (x.originalPath || '').endsWith('.app') || x.category === 'desktop-app');
+                    const allRestored = g.items.length > 0 && g.items.every((x) => x.status === 'restored');
+                    const collapsedByDefault = g.items.length > 3;
+                    return `
+                      <div class="recovery-app-group">
+                        <div class="recovery-app-head">
+                          <div style="min-width:0;flex:1">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                              <span class="badge ${hasBundle ? 'blue' : 'gray'}">${hasBundle ? '应用卸载' : '应用关联'}</span>
+                              <span style="font-weight:600;font-size:12px">${esc(g.appName)}</span>
+                              <span class="apps-meta">共 ${g.items.length} 项 · ${fmtBytes(totalGroupSize)}</span>
+                            </div>
+                            ${g.appId ? `<div class="apps-meta mono">${esc(g.appId)}</div>` : ''}
+                          </div>
+                          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                            ${entryIds.length ? `<button class="pip-op-btn primary" data-rec-restore-app="${esc(b.batchId)}" data-rec-entry-ids="${esc(entryIds.join(','))}">还原整个应用 (${entryIds.length})</button>` : (allRestored ? '<span class="badge green">整应用已还原</span>' : '')}
+                            <button class="pip-op-btn" data-rec-toggle-app>${collapsedByDefault ? `展开明细 (${g.items.length}) ▾` : '收起 ▴'}</button>
+                          </div>
+                        </div>
+                        <div class="recovery-app-items" ${collapsedByDefault ? 'hidden' : ''}>
+                          ${g.items.map(renderSingleItem).join('')}
+                        </div>
+                      </div>`;
+                  }).join('');
+                })()}
               </div>
             </div>
           `;
@@ -3799,6 +3981,29 @@
         if (copyBtn) {
           await call('copy', { text: copyBtn.dataset.recCopyCmd });
           toast('已复制重装命令到剪贴板');
+          return;
+        }
+        const toggleAppBtn = e.target.closest('[data-rec-toggle-app]');
+        if (toggleAppBtn) {
+          const groupEl = toggleAppBtn.closest('.recovery-app-group');
+          const listEl = groupEl && groupEl.querySelector('.recovery-app-items');
+          if (listEl) {
+            const nextHidden = !listEl.hidden;
+            listEl.hidden = nextHidden;
+            const count = listEl.querySelectorAll('.recovery-item').length;
+            toggleAppBtn.textContent = nextHidden ? `展开明细 (${count}) ▾` : '收起 ▴';
+          }
+          return;
+        }
+        const ra = e.target.closest('[data-rec-restore-app]');
+        if (ra) {
+          const policy = ($('#rec-conflict-policy') && $('#rec-conflict-policy').value) || 'safeMerge';
+          const entryIds = (ra.dataset.recEntryIds || '').split(',').filter(Boolean);
+          const r = await call('cleanRestoreBatch', { batchId: ra.dataset.recRestoreApp, entryIds, conflictPolicy: policy });
+          toast((r && r.messages && r.messages[0]) || `已还原应用（${(r && r.restoredCount) || 0} 项）`);
+          openCleanRecoveryModal();
+          if (state.view === 'apps' || state.apps.loaded) loadDesktopApps({ animateRemove: false });
+          if (state.clean.loaded) loadCleanScan();
           return;
         }
         const rb = e.target.closest('[data-rec-restore-batch]');
@@ -3852,6 +4057,7 @@
       else if (state.view === 'apps') renderDesktopApps();
       else if (state.view === 'clean') renderCleanView();
       else if (state.view === 'docker') renderDockerView();
+      else if (state.view === 'memory') renderMemoryTable();
       else renderTable();
     });
 
@@ -3863,17 +4069,14 @@
       else if (state.view === 'apps') renderDesktopApps();
       else if (state.view === 'clean') renderCleanView();
       else if (state.view === 'docker') renderDockerView();
+      else if (state.view === 'memory') renderMemoryTable();
       else renderTable();
     });
 
-    $('#nav').addEventListener('click', (e) => {
-      const btn = e.target.closest('.nav-item');
-      if (!btn) return;
-      setFilter(btn.dataset.filter);
-    });
+    bindMemoryEvents();
 
-    $('#nav-space').addEventListener('click', (e) => {
-      const btn = e.target.closest('.nav-item');
+    $('#list-filters').addEventListener('click', (e) => {
+      const btn = e.target.closest('.list-filter-pill');
       if (!btn) return;
       setFilter(btn.dataset.filter);
     });
@@ -3900,6 +4103,7 @@
     bindTableSort('#docker-images-head', () => state.docker.imgSort, (s) => { state.docker.imgSort = s; }, () => renderDockerView());
     bindTableSort('#docker-containers-head', () => state.docker.ctrSort, (s) => { state.docker.ctrSort = s; }, () => renderDockerView());
     bindTableSort('#docker-volumes-head', () => state.docker.volSort, (s) => { state.docker.volSort = s; }, () => renderDockerView());
+    bindTableSort('#mem-table-head', () => state.memory.sort, (s) => { state.memory.sort = s; }, () => renderMemoryTable());
 
     $('#table-body').addEventListener('click', (e) => {
       const check = e.target.closest('.checkbox');
@@ -4221,6 +4425,20 @@
       call('cancelBrewSizes').catch(() => {});
       state.sizing = false;
     }
+    if (prevView === 'memory' && view !== 'memory') {
+      stopMemoryPolling();
+    }
+    if (prevView !== view) {
+      if (prevView === 'apps') $('#apps-table-body').innerHTML = '';
+      if (prevView === 'clean') $('#clean-table-body').innerHTML = '';
+      if (prevView === 'memory') $('#mem-table-body').innerHTML = '';
+      if (prevView === 'docker') {
+        $('#docker-images-body').innerHTML = '';
+        $('#docker-containers-body').innerHTML = '';
+        $('#docker-volumes-body').innerHTML = '';
+      }
+      call('setActiveTab', { tab: view }).catch(() => {});
+    }
     state.view = view;
     $$('#view-switch button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
     $('#list-view').hidden = view !== 'list';
@@ -4228,31 +4446,35 @@
     $('#apps-view').hidden = view !== 'apps';
     $('#clean-view').hidden = view !== 'clean';
     $('#docker-view').hidden = view !== 'docker';
+    $('#memory-view').hidden = view !== 'memory';
     $('#pip-view').hidden = view !== 'pip';
     $('#npm-view').hidden = view !== 'npm';
 
-    // 左侧筛选菜单只在「按包」视图生效；簇/桌面应用/清理/Docker 视图保留搜索
-    const navAvailable = view === 'list';
-    $('#sidebar').classList.toggle('nav-dimmed', !navAvailable);
-    const tip = navAvailable ? '' : '筛选只在「按包」视图生效，点击返回软件列表';
-    $('#nav').title = tip;
-    $('#nav-space').title = tip;
-
-    const searchAvailable = view === 'list' || view === 'cluster' || view === 'apps' || view === 'clean' || view === 'docker';
+    const searchAvailable = view === 'list' || view === 'cluster' || view === 'apps' || view === 'clean' || view === 'docker' || view === 'memory';
     const searchInput = $('#search');
     searchInput.disabled = !searchAvailable;
     searchInput.closest('.search-box').classList.toggle('search-disabled', !searchAvailable);
     searchInput.placeholder = searchAvailable ? '搜索名称、描述或路径' : '当前视图不支持搜索';
     $('#search-clear').hidden = !searchAvailable || !state.query;
 
-    if (view === 'apps' && !state.apps.loaded) {
-      loadDesktopApps();
+    if (view === 'apps') {
+      if (!state.apps.loaded) loadDesktopApps();
+      else renderDesktopApps();
     }
-    if (view === 'clean' && ((state.clean.cat === 'git' && !state.clean.git.loaded) || (state.clean.cat !== 'git' && !state.clean.loaded))) {
-      loadCleanActiveTab();
+    if (view === 'clean') {
+      if ((state.clean.cat === 'git' && !state.clean.git.loaded) || (state.clean.cat !== 'git' && !state.clean.loaded)) {
+        loadCleanActiveTab();
+      } else {
+        renderCleanView();
+      }
     }
-    if (view === 'docker' && !state.docker.loaded) {
-      loadDockerOverview();
+    if (view === 'docker') {
+      if (!state.docker.loaded) loadDockerOverview();
+      else renderDockerView();
+    }
+    if (view === 'memory') {
+      loadMemorySnapshot();
+      startMemoryPolling();
     }
     if (view === 'pip' && !state.pip.envs.length) {
       loadPipEnvironments();
@@ -4288,7 +4510,7 @@
   function setFilter(filter) {
     if (state.view !== 'list') switchView('list');
     state.filter = filter;
-    $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.filter === filter));
+    $$('#list-filters .list-filter-pill').forEach((el) => el.classList.toggle('active', el.dataset.filter === filter));
     renderTable();
   }
 
@@ -4297,10 +4519,20 @@
   async function boot() {
     bindEvents();
     call('appInfo').then((info) => {
-      const el = document.getElementById('app-version');
-      if (el && info && info.version) el.textContent = 'v' + info.version;
+      if (info && info.version) state.appVersion = info.version;
     }).catch(() => {});
     $('#table-body').innerHTML = '<div class="loading-block"><div class="spinner"></div><div>正在读取 Homebrew 数据…</div></div>';
+
+    // 左侧全局纵览卡片点击快捷跳转对应菜单
+    $('#stats').addEventListener('click', (e) => {
+      const card = e.target.closest('.stat-card');
+      if (!card) return;
+      if (card.dataset.jumpFilter) {
+        setFilter(card.dataset.jumpFilter);
+      } else if (card.dataset.jumpView) {
+        switchView(card.dataset.jumpView);
+      }
+    });
 
     try {
       await scan();
@@ -4310,8 +4542,476 @@
     }
   }
 
+  /* ---------------- 内存管理 ---------------- */
+
+  function iconURL(appPath, px = 64) {
+    if (!appPath) return '';
+    return `brew-icon://app?path=${encodeURIComponent(appPath)}&px=${px}`;
+  }
+
+  function startMemoryPolling() {
+    stopMemoryPolling();
+    if (state.memory.paused) return;
+    state.memory.timer = setInterval(() => {
+      if (state.view === 'memory' && !document.hidden && !state.memory.paused) {
+        loadMemorySnapshot({ silent: true });
+      }
+    }, 5000);
+  }
+
+  function stopMemoryPolling() {
+    if (state.memory.timer) {
+      clearInterval(state.memory.timer);
+      state.memory.timer = null;
+    }
+  }
+
+  async function loadMemorySnapshot(opts = {}) {
+    const { silent = false } = opts;
+    if (state.memory.loading) return;
+
+    if (silent) {
+      state.memory.loading = true;
+      try {
+        const snap = await call('memorySnapshot', { mode: state.memory.mode });
+        state.memory.snapshot = snap;
+        state.memory.loaded = true;
+        const idx = Number(snap.pressureIndex || 0);
+        state.memory.history.push(idx);
+        if (state.memory.history.length > 28) state.memory.history.shift();
+        renderMemoryDashboard(snap);
+        renderMemoryTable();
+      } catch (_) {
+        // 静默后台轮询失败不打断当前状态栏
+      } finally {
+        state.memory.loading = false;
+      }
+      return;
+    }
+
+    const isInitial = !state.memory.loaded;
+    await runProgressiveStream({
+      action: 'memorySnapshot',
+      args: { mode: state.memory.mode },
+      body: $('#mem-table-body'),
+      isScanning: () => state.memory.loading,
+      setScanning: (v) => { state.memory.loading = v; },
+      showLoading: true,
+      loadingText: isInitial ? '正在读取系统内存与进程快照…' : '正在刷新内存与进程列表…',
+      busyStatus: '正在采集系统内存与进程状态…',
+      progressLabel: '正在采集进程内存',
+      failLabel: '读取内存失败',
+      onEvent: (ev) => {
+        if (ev.phase === 'skeleton') {
+          const idx = Number(ev.pressureIndex || 0);
+          if (!state.memory.history.length) state.memory.history.push(idx);
+          renderMemoryDashboard(ev);
+          setStatus('已读取物理内存概览，正在枚举进程…', 'busy');
+        }
+      },
+      onComplete: (snap) => {
+        if (!snap) return;
+        state.memory.snapshot = snap;
+        state.memory.loaded = true;
+        const idx = Number(snap.pressureIndex || 0);
+        state.memory.history.push(idx);
+        if (state.memory.history.length > 28) state.memory.history.shift();
+        renderMemoryDashboard(snap);
+        renderMemoryTable();
+        setStatus(`内存已用 ${fmtBytes(snap.usedBytes || 0)} / ${fmtBytes(snap.totalBytes || 0)} · ${snap.appCount || 0} 个应用 · ${snap.processCount || 0} 个进程`, 'ok');
+      }
+    });
+  }
+
+  function renderMemoryDashboard(snapOverride) {
+    const s = snapOverride || state.memory.snapshot;
+    if (!s) return;
+    const total = Math.max(1, Number(s.totalBytes || 1));
+    const appB = Number(s.appBytes || 0);
+    const wiredB = Number(s.wiredBytes || 0);
+    const compB = Number(s.compressedBytes || 0);
+    const cachedB = Number(s.cachedBytes || 0);
+    const freeB = Number(s.freeBytes || 0);
+
+    $('#mem-total-title').textContent = `物理内存构成（${fmtBytes(total)}）`;
+    $('#mem-free-text').textContent = `可用 ${fmtBytes(freeB)}`;
+    $('#mem-seg-app').style.width = `${Math.min(100, (appB / total) * 100)}%`;
+    $('#mem-seg-wired').style.width = `${Math.min(100, (wiredB / total) * 100)}%`;
+    $('#mem-seg-comp').style.width = `${Math.min(100, (compB / total) * 100)}%`;
+    $('#mem-seg-cached').style.width = `${Math.min(100, (cachedB / total) * 100)}%`;
+
+    $('#mem-lg-app').textContent = fmtBytes(appB);
+    $('#mem-lg-wired').textContent = fmtBytes(wiredB);
+    $('#mem-lg-comp').textContent = fmtBytes(compB);
+    $('#mem-lg-cached').textContent = fmtBytes(cachedB);
+
+    const lvl = Number(s.pressureLevel || 1);
+    const pIdx = Number(s.pressureIndex || 0);
+    const badge = $('#mem-pressure-badge');
+    badge.className = 'mem-pressure-pill ' + (lvl >= 4 ? 'pressure-critical' : lvl === 2 ? 'pressure-warn' : 'pressure-normal');
+    badge.textContent = lvl >= 4 ? '压力严重' : lvl === 2 ? '压力偏高' : '压力正常';
+
+    $('#mem-counts-meta').textContent = `${s.appCount || 0} 应用 · ${s.processCount || 0} 进程 · 2s 采样`;
+    $('#mem-swap-detail').textContent = `Swap 已用：${fmtBytes(s.swapUsedBytes || 0)} / ${fmtBytes(s.swapTotalBytes || 0)}`;
+    $('#mem-pressure-pct').textContent = `压力指数：${pIdx}%`;
+
+    const hist = state.memory.history.length > 1 ? state.memory.history : [pIdx, pIdx];
+    const pts = hist.map((v, i) => `${(i / (hist.length - 1)) * 300},${44 - (Math.min(100, v) / 100) * 40}`).join(' ');
+    const stroke = lvl >= 4 ? 'var(--red)' : lvl === 2 ? 'var(--orange)' : 'var(--green)';
+    $('#mem-spark-svg').innerHTML = `<polyline fill="none" stroke="${stroke}" stroke-width="2" points="${pts}" />`;
+  }
+
+  function memLevelBadge(lv) {
+    if (lv === 'L0') return '<span class="mem-badge l0">L0 安全可退</span>';
+    if (lv === 'L1') return '<span class="mem-badge l1">L1 后台/Helper</span>';
+    if (lv === 'L2') return '<span class="mem-badge l2">L2 桌面组件</span>';
+    return '<span class="mem-badge l3">🔒 L3 系统保护</span>';
+  }
+
+  function getFilteredMemoryRows() {
+    const s = state.memory.snapshot;
+    if (!s) return [];
+    const raw = state.memory.mode === 'apps' ? (s.apps || []) : (s.processes || []);
+    const q = (state.query || '').trim().toLowerCase();
+    const flt = state.memory.filter;
+
+    const filtered = raw.filter((it) => {
+      if (flt === 'L0' && it.level !== 'L0') return false;
+      if (flt === 'L1' && it.level !== 'L1') return false;
+      if (flt === 'L3' && it.level !== 'L3') return false;
+      if (flt === 'heavy' && Number(it.memBytes || 0) < 500 * 1024 * 1024) return false;
+      if (q) {
+        const selfMatch = `${it.name || ''} ${it.procName || ''} ${it.bundleId || ''} ${it.execPath || ''} ${it.pid || ''}`.toLowerCase().includes(q);
+        const childMatch = Array.isArray(it.children) && it.children.some((c) => `${c.name || ''} ${c.pid || ''}`.toLowerCase().includes(q));
+        if (!selfMatch && !childMatch) return false;
+      }
+      return true;
+    });
+
+    return sortList(filtered, state.memory.sort, {
+      name: (it) => String(it.name || '').toLowerCase(),
+      pid: (it) => Number(it.pid || 0),
+      cpu: (it) => Number(it.cpu || 0),
+      mem: (it) => Number(it.memBytes || 0),
+    });
+  }
+
+  function renderMemoryTable() {
+    const rows = getFilteredMemoryRows();
+    const body = $('#mem-table-body');
+    const q = (state.query || '').trim().toLowerCase();
+    if (!rows.length) {
+      body.innerHTML = `<div class="loading-block"><div>${q ? `没有匹配“${esc(state.query.trim())}”的进程或应用` : '没有匹配的进程或应用'}</div></div>`;
+      updateMemoryBottomBar();
+      return;
+    }
+
+    const html = [];
+    for (const it of rows) {
+      const pid = Number(it.pid);
+      const locked = it.level === 'L3';
+      const hasKids = state.memory.mode === 'apps' && Array.isArray(it.children) && it.children.length > 0;
+      const childMatched = q && hasKids && it.children.some((c) => `${c.name || ''} ${c.pid || ''}`.toLowerCase().includes(q));
+      const isExp = state.memory.expanded.has(it.key || String(pid)) || childMatched;
+      const checked = state.memory.selected.has(pid) ? 'checked' : '';
+      const resolvedIcon = it.iconPath ? iconURL(it.iconPath, 64) : (it.icon || '');
+      const iconHtml = resolvedIcon
+        ? `<img class="mem-app-icon" src="${esc(resolvedIcon)}" loading="lazy" decoding="async" alt="">`
+        : `<span class="mem-app-fallback">${esc((it.name || '?').slice(0, 2).toUpperCase())}</span>`;
+      const sub = state.memory.mode === 'apps' && it.processCount > 1
+        ? `含 ${it.processCount} 个进程`
+        : (it.bundleId || it.execPath || '');
+
+      html.push(`
+        <div class="mem-row ${state.memory.selected.has(pid) ? 'selected' : ''}" data-row-key="mem-${pid}" data-pid="${pid}">
+          <div><input type="checkbox" class="mem-chk" data-pid="${pid}" ${checked} ${locked ? 'disabled' : ''}></div>
+          <div class="mem-proc-cell">
+            ${hasKids
+              ? `<button class="mem-expand-btn" data-expand="${esc(it.key || String(pid))}">${isExp ? '▾' : '▸'}</button>`
+              : '<span style="width:18px;flex-shrink:0"></span>'}
+            ${iconHtml}
+            <div style="min-width:0">
+              <div class="mem-proc-title">${esc(it.name)}</div>
+              ${sub ? `<div class="mem-proc-sub">${esc(sub)}</div>` : ''}
+            </div>
+          </div>
+          <div class="num mono">${pid}</div>
+          <div class="num mono"><strong>${fmtBytes(it.memBytes || 0)}</strong></div>
+          <div class="num mono">${Number(it.cpu || 0).toFixed(1)}%</div>
+          <div>${memLevelBadge(it.level)}</div>
+          <div class="mem-row-ops">
+            ${locked
+              ? '<span style="font-size:11px;color:var(--text-3)">系统保护</span>'
+              : `<button class="btn ghost sm" data-mem-kill="${pid}" data-mode="graceful" data-name="${esc(it.name)}" data-level="${it.level}">${it.level === 'L1' ? '释放' : '退出'}</button>
+                 <button class="btn danger sm" data-mem-kill="${pid}" data-mode="force" data-name="${esc(it.name)}" data-level="${it.level}">强杀</button>`}
+          </div>
+        </div>
+      `);
+
+      if (hasKids && isExp) {
+        for (const ch of it.children) {
+          const cPid = Number(ch.pid);
+          const cLocked = ch.level === 'L3';
+          const cChk = state.memory.selected.has(cPid) ? 'checked' : '';
+          html.push(`
+            <div class="mem-row child-row ${state.memory.selected.has(cPid) ? 'selected' : ''}" data-pid="${cPid}">
+              <div><input type="checkbox" class="mem-chk" data-pid="${cPid}" ${cChk} ${cLocked ? 'disabled' : ''}></div>
+              <div class="mem-proc-cell" style="padding-left:26px">
+                <span style="color:var(--text-3)">└</span>
+                <div class="mem-proc-title">${esc(ch.name)}</div>
+              </div>
+              <div class="num mono">${cPid}</div>
+              <div class="num mono">${fmtBytes(ch.memBytes || 0)}</div>
+              <div class="num mono">${Number(ch.cpu || 0).toFixed(1)}%</div>
+              <div>${memLevelBadge(ch.level)}</div>
+              <div class="mem-row-ops">
+                ${cLocked ? '' : `<button class="btn ghost sm" data-mem-kill="${cPid}" data-mode="graceful" data-name="${esc(ch.name)}" data-level="${ch.level}">释放 Helper</button>`}
+              </div>
+            </div>
+          `);
+        }
+      }
+    }
+    body.innerHTML = html.join('');
+    updateMemoryBottomBar();
+  }
+
+  function findMemoryMemByPid(pid) {
+    const s = state.memory.snapshot;
+    if (!s) return 0;
+    const p = (s.processes || []).find((x) => Number(x.pid) === pid);
+    if (p) return Number(p.memBytes || 0);
+    const a = (s.apps || []).find((x) => Number(x.pid) === pid);
+    return a ? Number(a.memBytes || 0) : 0;
+  }
+
+  function updateMemoryBottomBar() {
+    let cnt = 0;
+    let total = 0;
+    for (const pid of state.memory.selected) {
+      cnt++;
+      total += findMemoryMemByPid(pid);
+    }
+    $('#mem-bottom-info').innerHTML = `已选 <strong>${cnt}</strong> 项 · 预计释放 <strong>${fmtBytes(total)}</strong>`;
+    $('#mem-btn-batch-graceful').disabled = cnt === 0;
+    $('#mem-btn-batch-force').disabled = cnt === 0;
+  }
+
+  function findMemoryIdentityByPid(pid) {
+    const s = state.memory.snapshot;
+    if (!s) return null;
+    const p = (s.processes || []).find((x) => Number(x.pid) === pid);
+    if (p && p.identity) return p.identity;
+    for (const a of (s.apps || [])) {
+      if (Number(a.pid) === pid && a.leaderIdentity) return a.leaderIdentity;
+      if (Array.isArray(a.children)) {
+        const ch = a.children.find((c) => Number(c.pid) === pid);
+        if (ch && ch.identity) return ch.identity;
+      }
+    }
+    return null;
+  }
+
+  async function executeMemoryTerminate(pid, mode, name, level) {
+    if (level === 'L3') {
+      setStatus('已拦截：系统红线进程禁止终止', 'error');
+      return;
+    }
+    if (level === 'L2' || mode === 'force') {
+      const ok = await new Promise((resolveConfirm) => {
+        showModal({
+          title: mode === 'force' ? `强制结束「${name}」？` : `操作关键组件「${name}」？`,
+          sub: `PID: ${pid} · 安全等级 ${level}`,
+          body: `<div class="notice warn">${mode === 'force' ? '强制结束（SIGKILL）不会触发保存提示，可能导致未保存内容丢失。' : '该组件属于桌面关键界面进程，结束后系统可能会自动重建。'}</div>`,
+          actions: `<button class="btn ghost" id="mem-confirm-cancel">取消</button><button class="btn danger" id="mem-confirm-ok">确认执行</button>`,
+        });
+        $('#mem-confirm-cancel').addEventListener('click', () => { closeModal(); resolveConfirm(false); });
+        $('#mem-confirm-ok').addEventListener('click', () => { closeModal(); resolveConfirm(true); });
+      });
+      if (!ok) return;
+    }
+    const identity = findMemoryIdentityByPid(pid);
+    const res = await call('memoryTerminate', { pid, mode, identity });
+    if (res.ok) {
+      state.memory.selected.delete(pid);
+      const msg = `已释放「${name}」（约 ${fmtBytes(res.freedBytes || 0)}）`;
+      toast(msg);
+      setStatus(msg, 'ok');
+      await loadMemorySnapshot({ silent: false });
+    } else {
+      toast(res.error || '操作失败');
+      setStatus(res.error || '操作失败', 'error');
+    }
+  }
+
+  function openSmartCleanModal() {
+    const s = state.memory.snapshot;
+    if (!s) return;
+    const candidates = (s.processes || [])
+      .filter((p) => p.level === 'L1' && Number(p.memBytes || 0) >= 350 * 1024 * 1024)
+      .slice(0, 16);
+
+    const listHtml = candidates.length
+      ? candidates.map((c) => `
+          <label class="impact-row" style="cursor:pointer">
+            <span style="display:flex;align-items:center;gap:6px"><input type="checkbox" class="mem-smart-chk" value="${c.pid}" checked><span>${esc(c.name)} <span class="mono" style="color:var(--text-3)">#${c.pid}</span></span></span>
+            <span class="value mono">${fmtBytes(c.memBytes || 0)}</span>
+          </label>`).join('')
+      : '<div class="notice info">当前没有超过 350 MB 的高膨胀后台 / Helper 进程。</div>';
+
+    showModal({
+      title: '一键智能清理内存',
+      sub: '已自动过滤 L2/L3 系统关键进程，仅安全释放高膨胀后台 / Helper 子进程（附带 PID 复用校验）',
+      body: `<div style="max-height:240px;overflow-y:auto">${listHtml}</div>`,
+      actions: '<button class="btn ghost" id="mem-smart-cancel">取消</button><button class="btn primary" id="mem-smart-ok">立即释放</button>',
+    });
+
+    $('#mem-smart-cancel').addEventListener('click', closeModal);
+    $('#mem-smart-ok').addEventListener('click', async () => {
+      const targets = Array.from(document.querySelectorAll('.mem-smart-chk:checked')).map((el) => {
+        const pid = Number(el.value);
+        return { pid, identity: findMemoryIdentityByPid(pid) };
+      });
+      closeModal();
+      if (!targets.length) return;
+      setStatus('正在执行智能内存释放…', 'loading');
+      try {
+        const res = await call('memoryBatchClean', { targets, mode: 'graceful' });
+        const msg = `已释放 ${res.terminatedCount || 0} 个进程（约 ${fmtBytes(res.freedBytes || 0)}）`;
+        toast(msg);
+        setStatus(msg, 'ok');
+        await loadMemorySnapshot({ silent: false });
+      } catch (err) {
+        toast(`内存清理失败：${err.message}`);
+        setStatus(`内存清理失败：${err.message}`, 'error');
+      }
+    });
+  }
+
+  function bindMemoryEvents() {
+    $('#mem-mode-switch').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      state.memory.mode = btn.dataset.mode;
+      $$('#mem-mode-switch button').forEach((b) => b.classList.toggle('active', b === btn));
+      state.memory.selected.clear();
+      renderMemoryTable();
+    });
+
+    $('#mem-filter-pills').addEventListener('click', (e) => {
+      const btn = e.target.closest('.list-filter-pill');
+      if (!btn) return;
+      state.memory.filter = btn.dataset.filter;
+      $$('#mem-filter-pills .list-filter-pill').forEach((b) => b.classList.toggle('active', b === btn));
+      renderMemoryTable();
+    });
+
+    $('#mem-table-body').addEventListener('click', (e) => {
+      const exp = e.target.closest('[data-expand]');
+      if (exp) {
+        const k = exp.dataset.expand;
+        if (state.memory.expanded.has(k)) state.memory.expanded.delete(k);
+        else state.memory.expanded.add(k);
+        renderMemoryTable();
+        return;
+      }
+      const killBtn = e.target.closest('[data-mem-kill]');
+      if (killBtn) {
+        executeMemoryTerminate(
+          Number(killBtn.dataset.memKill),
+          killBtn.dataset.mode,
+          killBtn.dataset.name,
+          killBtn.dataset.level
+        );
+      }
+    });
+
+    $('#mem-table-body').addEventListener('change', (e) => {
+      if (!e.target.classList.contains('mem-chk')) return;
+      const pid = Number(e.target.dataset.pid);
+      if (e.target.checked) state.memory.selected.add(pid);
+      else state.memory.selected.delete(pid);
+      renderMemoryTable();
+    });
+
+    $('#mem-chk-all').addEventListener('change', (e) => {
+      state.memory.selected.clear();
+      if (e.target.checked) {
+        getFilteredMemoryRows()
+          .filter((it) => it.level !== 'L3' && it.level !== 'L2')
+          .forEach((it) => state.memory.selected.add(Number(it.pid)));
+      }
+      renderMemoryTable();
+    });
+
+    $('#mem-btn-pause').addEventListener('click', (e) => {
+      state.memory.paused = !state.memory.paused;
+      e.target.textContent = state.memory.paused ? '恢复采样' : '暂停采样';
+      if (state.memory.paused) stopMemoryPolling();
+      else startMemoryPolling();
+    });
+
+    $('#mem-btn-smart-clean').addEventListener('click', openSmartCleanModal);
+
+    $('#mem-btn-batch-graceful').addEventListener('click', async () => {
+      const targets = Array.from(state.memory.selected).map((pid) => ({ pid, identity: findMemoryIdentityByPid(pid) }));
+      if (!targets.length) return;
+      const res = await call('memoryBatchClean', { targets, mode: 'graceful' });
+      state.memory.selected.clear();
+      const msg = `批量退出 ${res.terminatedCount || 0} 项（约 ${fmtBytes(res.freedBytes || 0)}）`;
+      toast(msg);
+      setStatus(msg, 'ok');
+      await loadMemorySnapshot({ silent: false });
+    });
+
+    $('#mem-btn-batch-force').addEventListener('click', async () => {
+      const targets = Array.from(state.memory.selected).map((pid) => ({ pid, identity: findMemoryIdentityByPid(pid) }));
+      if (!targets.length) return;
+      const res = await call('memoryBatchClean', { targets, mode: 'force' });
+      state.memory.selected.clear();
+      const msg = `批量强制结束 ${res.terminatedCount || 0} 项（约 ${fmtBytes(res.freedBytes || 0)}）`;
+      toast(msg);
+      setStatus(msg, 'ok');
+      await loadMemorySnapshot({ silent: false });
+    });
+
+    if (window.__brew) {
+      window.__brew.onMemoryPressure = (level) => {
+        if (state.view !== 'clean') {
+          state.clean.children = {};
+          if (level === 'critical') {
+            state.clean.items = [];
+            state.clean.loaded = false;
+          }
+        }
+        if (state.view !== 'memory') {
+          state.memory.snapshot = null;
+          state.memory.history = [];
+          state.memory.loaded = false;
+        }
+        if (state.view !== 'apps' && level === 'critical') {
+          state.apps.list = [];
+          state.apps.loaded = false;
+        }
+        if (level === 'critical' && window.__activeLogBuffer) {
+          window.__activeLogBuffer.clear();
+        }
+      };
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopMemoryPolling();
+      } else if (state.view === 'memory' && !state.memory.paused) {
+        startMemoryPolling();
+      }
+    });
+  }
+
   window.addEventListener('error', (e) => {
-    console.error('界面异常', e.error || e.message);
+    const msg = (e && (e.error && e.error.stack || e.message)) || 'unknown error';
+    console.error('界面异常', msg);
+    call('logError', { message: String(msg) }).catch(() => {});
   });
 
   boot();

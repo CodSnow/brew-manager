@@ -22,49 +22,41 @@
       </div>
       <div class="brand-text">
         <div class="brand-title">Brew Manager</div>
-        <div class="brand-sub" id="brand-sub">Homebrew 管理器</div>
+        <div class="brand-sub" id="brand-sub">macOS 空间与软件管理</div>
       </div>
     </div>
 
-    <nav class="nav" id="nav">
-      <button class="nav-item active" data-filter="all">
-        <span class="nav-label">全部软件</span>
-        <span class="nav-count" id="count-all">—</span>
-      </button>
-      <button class="nav-item" data-filter="requested">
-        <span class="nav-label">主动安装</span>
-        <span class="nav-count" id="count-requested">—</span>
-      </button>
-      <button class="nav-item" data-filter="dependency">
-        <span class="nav-label">依赖组件</span>
-        <span class="nav-count" id="count-dependency">—</span>
-      </button>
-      <button class="nav-item" data-filter="outdated">
-        <span class="nav-label">可升级</span>
-        <span class="nav-count" id="count-outdated">—</span>
-      </button>
-      <button class="nav-item" data-filter="removable">
-        <span class="nav-label">可安全卸载</span>
-        <span class="nav-count" id="count-removable">—</span>
-      </button>
-    </nav>
-
-    <div class="nav-section-title">空间</div>
-    <nav class="nav" id="nav-space">
-      <button class="nav-item" data-filter="largest">
-        <span class="nav-label">占用最大</span>
-        <span class="nav-count" id="count-largest">Top 20</span>
-      </button>
-    </nav>
-
-    <div class="sidebar-footer">
-      <div class="meta-line"><span>Homebrew</span><span id="meta-version">—</span></div>
-      <div class="meta-line"><span>安装前缀</span><span id="meta-prefix" class="mono">—</span></div>
-      <div class="app-version-box">
-        <div class="app-version-label">Brew Manager</div>
-        <div class="app-version-value" id="app-version" title="v—">v—</div>
+    <div class="sidebar-stats-title">全局纵览</div>
+    <section id="stats" class="sidebar-stats">
+      <div class="stat-card clickable" data-jump-view="apps" title="点击查看桌面应用列表">
+        <div class="stat-head">
+          <div class="stat-label">已安装软件</div>
+          <div class="stat-value" id="stat-global-apps">—</div>
+        </div>
+        <div class="stat-foot" id="stat-global-apps-foot">桌面应用 + Homebrew</div>
       </div>
-    </div>
+      <div class="stat-card clickable" data-jump-view="list" title="点击查看占用明细">
+        <div class="stat-head">
+          <div class="stat-label">已管理占用</div>
+          <div class="stat-value" id="stat-global-size">—</div>
+        </div>
+        <div class="stat-foot" id="stat-global-size-foot">Brew · 桌面应用 · 缓存</div>
+      </div>
+      <div class="stat-card clickable" data-jump-filter="outdated" title="点击筛选可升级软件包">
+        <div class="stat-head">
+          <div class="stat-label">可升级</div>
+          <div class="stat-value" id="stat-outdated">—</div>
+        </div>
+        <div class="stat-foot" id="stat-outdated-foot">当前版本之后有新版本</div>
+      </div>
+      <div class="stat-card clickable" data-jump-view="clean" title="点击前往垃圾清理">
+        <div class="stat-head">
+          <div class="stat-label">可清理空间</div>
+          <div class="stat-value" id="stat-cleanable">—</div>
+        </div>
+        <div class="stat-foot" id="stat-cleanable-foot">垃圾清理 + 下载缓存</div>
+      </div>
+    </section>
   </aside>
 
   <!-- 主区 -->
@@ -84,6 +76,7 @@
         <button data-view="apps">桌面应用</button>
         <button data-view="clean">垃圾清理</button>
         <button data-view="docker">Docker</button>
+        <button data-view="memory">内存管理</button>
         <button data-view="pip">Python 包</button>
         <button data-view="npm">npm 缓存</button>
       </div>
@@ -97,31 +90,38 @@
       </div>
     </header>
 
-    <section id="stats">
-      <div class="stat-card">
-        <div class="stat-label">总占用</div>
-        <div class="stat-value" id="stat-total">—</div>
-        <div class="stat-foot" id="stat-total-foot">Cellar + Caskroom</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">软件包</div>
-        <div class="stat-value" id="stat-count">—</div>
-        <div class="stat-foot" id="stat-count-foot">formula / cask</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">可升级</div>
-        <div class="stat-value" id="stat-outdated">—</div>
-        <div class="stat-foot">当前版本之后有新版本</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">可清理</div>
-        <div class="stat-value" id="stat-cache">—</div>
-        <div class="stat-foot">下载缓存</div>
-      </div>
-    </section>
-
     <section id="content">
       <div id="list-view">
+        <div class="view-overview-strip" id="brew-overview-strip">
+          <div class="mini-stat">
+            <span class="mini-stat-label">Homebrew 总占用</span>
+            <span class="mini-stat-val" id="brew-stat-total">—</span>
+            <span class="mini-stat-sub" id="brew-stat-total-foot">Cellar + Caskroom</span>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">软件包</span>
+            <span class="mini-stat-val" id="brew-stat-count">—</span>
+            <span class="mini-stat-sub" id="brew-stat-count-foot">formula / cask</span>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">可升级</span>
+            <span class="mini-stat-val" id="brew-stat-outdated">—</span>
+            <span class="mini-stat-sub">当前版本之后有新版本</span>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">下载缓存</span>
+            <span class="mini-stat-val" id="brew-stat-cache">—</span>
+            <span class="mini-stat-sub">~/Library/Caches/Homebrew</span>
+          </div>
+        </div>
+        <div class="list-filters" id="list-filters">
+          <button class="list-filter-pill active" data-filter="all">全部软件 <span class="pill-cnt" id="count-all">—</span></button>
+          <button class="list-filter-pill" data-filter="requested">主动安装 <span class="pill-cnt" id="count-requested">—</span></button>
+          <button class="list-filter-pill" data-filter="dependency">依赖组件 <span class="pill-cnt" id="count-dependency">—</span></button>
+          <button class="list-filter-pill" data-filter="outdated">可升级 <span class="pill-cnt" id="count-outdated">—</span></button>
+          <button class="list-filter-pill" data-filter="removable">可安全卸载 <span class="pill-cnt" id="count-removable">—</span></button>
+          <button class="list-filter-pill" data-filter="largest">占用最大 <span class="pill-cnt" id="count-largest">Top 20</span></button>
+        </div>
         <div class="table-head" id="table-head">
           <div class="col-check"></div>
           <div class="col-name sortable" data-sort="name">名称</div>
@@ -202,6 +202,28 @@
           <div class="apps-actions">
             <button class="btn ghost" id="apps-history-btn">卸载历史与还原</button>
             <button class="btn ghost" id="apps-check" hidden>检查更新</button>
+          </div>
+        </div>
+        <div class="view-overview-strip" id="apps-overview-strip">
+          <div class="mini-stat">
+            <span class="mini-stat-label">已安装桌面应用</span>
+            <span class="mini-stat-val" id="apps-stat-count">—</span>
+            <span class="mini-stat-sub" id="apps-stat-count-foot">/Applications 与 ~/Applications</span>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">独立安装</span>
+            <span class="mini-stat-val" id="apps-stat-direct">—</span>
+            <span class="mini-stat-sub">非商店 / 非 Brew 管理</span>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">App Store / Sparkle</span>
+            <span class="mini-stat-val" id="apps-stat-store">—</span>
+            <span class="mini-stat-sub" id="apps-stat-store-foot">商店与内置更新</span>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">应用总占用</span>
+            <span class="mini-stat-val" id="apps-stat-size">—</span>
+            <span class="mini-stat-sub" id="apps-stat-size-foot">不含沙盒与缓存残留</span>
           </div>
         </div>
         <div class="apps-table-head" id="apps-table-head">
@@ -379,6 +401,83 @@
               <div class="pip-col-ops">操作</div>
             </div>
             <div class="pip-table-body" id="pip-table-body"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 内存管理视图 -->
+      <div id="memory-view" hidden>
+        <div class="mem-dashboard">
+          <div class="mem-dash-card">
+            <div class="mem-dash-top">
+              <div class="mem-dash-title">
+                <span id="mem-total-title">物理内存构成</span>
+                <span class="mem-pressure-pill pressure-normal" id="mem-pressure-badge">压力正常</span>
+              </div>
+              <span class="mono mem-free-label" id="mem-free-text">可用 —</span>
+            </div>
+            <div class="mem-bar">
+              <div class="mem-seg-app" id="mem-seg-app" style="width:0%"></div>
+              <div class="mem-seg-wired" id="mem-seg-wired" style="width:0%"></div>
+              <div class="mem-seg-comp" id="mem-seg-comp" style="width:0%"></div>
+              <div class="mem-seg-cached" id="mem-seg-cached" style="width:0%"></div>
+            </div>
+            <div class="mem-legend">
+              <span class="mem-legend-item"><i class="mem-dot" style="background:var(--accent)"></i>App 内存 <b id="mem-lg-app">—</b></span>
+              <span class="mem-legend-item"><i class="mem-dot" style="background:var(--orange)"></i>联动 <b id="mem-lg-wired">—</b></span>
+              <span class="mem-legend-item"><i class="mem-dot" style="background:#8944ab"></i>已压缩 <b id="mem-lg-comp">—</b></span>
+              <span class="mem-legend-item"><i class="mem-dot" style="background:#0071a4"></i>已缓存文件 <b id="mem-lg-cached">—</b></span>
+            </div>
+          </div>
+          <div class="mem-dash-card mem-spark-wrap">
+            <div class="mem-dash-top" style="margin-bottom:4px">
+              <div class="mem-dash-title">内存压力实时走势</div>
+              <span class="mono" style="font-size:11px;color:var(--text-3)" id="mem-counts-meta">2s 采样</span>
+            </div>
+            <svg class="mem-spark-svg" id="mem-spark-svg" viewBox="0 0 300 46" preserveAspectRatio="none"></svg>
+            <div class="mem-spark-meta">
+              <span id="mem-swap-detail">Swap 已用：—</span>
+              <span id="mem-pressure-pct">压力指数：—</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="mem-toolbar">
+          <div class="mem-toolbar-left">
+            <div class="mem-mode-switch" id="mem-mode-switch">
+              <button class="active" data-mode="apps">按应用聚合</button>
+              <button data-mode="procs">全部进程</button>
+            </div>
+            <div class="mem-filter-pills" id="mem-filter-pills">
+              <button class="list-filter-pill active" data-filter="all">全部</button>
+              <button class="list-filter-pill" data-filter="L0">安全可退 (L0)</button>
+              <button class="list-filter-pill" data-filter="L1">后台/Helper (L1)</button>
+              <button class="list-filter-pill" data-filter="heavy">高占用 ≥500MB</button>
+              <button class="list-filter-pill" data-filter="L3">系统保护 (L3)</button>
+            </div>
+          </div>
+          <div class="mem-toolbar-right">
+            <button class="btn ghost" id="mem-btn-pause">暂停采样</button>
+            <button class="btn primary" id="mem-btn-smart-clean">一键智能清理</button>
+          </div>
+        </div>
+
+        <div class="mem-table-head" id="mem-table-head">
+          <div class="mem-col-chk"><input type="checkbox" id="mem-chk-all" title="全选可清理项"></div>
+          <div class="sortable" data-sort="name">进程 / 应用名称</div>
+          <div class="num sortable" data-sort="pid">PID</div>
+          <div class="num sortable sorted-desc" data-sort="mem">内存 (Footprint)</div>
+          <div class="num sortable" data-sort="cpu">CPU %</div>
+          <div>安全等级</div>
+          <div style="text-align:right">操作</div>
+        </div>
+        <div class="mem-table-body" id="mem-table-body"></div>
+
+        <div class="mem-bottom-bar">
+          <div class="mem-bottom-info" id="mem-bottom-info">已选 <strong>0</strong> 项 · 预计释放 <strong>0 B</strong></div>
+          <div class="mem-bottom-actions">
+            <button class="btn ghost" id="mem-btn-batch-graceful" disabled>优雅退出所选</button>
+            <button class="btn danger" id="mem-btn-batch-force" disabled>强制结束所选</button>
           </div>
         </div>
       </div>

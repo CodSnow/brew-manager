@@ -59,6 +59,15 @@ final class SharedScanPool {
 
     private init() {}
 
+    func enqueue(_ task: @escaping () -> Void, group: DispatchGroup) {
+        group.enter()
+        queue.addOperation {
+            defer { group.leave() }
+            FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
+            task()
+        }
+    }
+
     /// 并发执行一批闭包并等待全部完成，统一配置线程级 setiopolicy_np（降权 + 关 atime + 防云拉取）
     func runAll(_ tasks: [() -> Void], token: ScanCancellationToken?) {
         guard !tasks.isEmpty else { return }

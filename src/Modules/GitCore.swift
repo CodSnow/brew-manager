@@ -170,12 +170,9 @@ final class GitCore {
                 return
             }
 
-            // 阶段 2：5 并发工作池扫描每个仓库体积与 Git 状态，扫到即增量流式推送
+            // 阶段 2：共享扫描池扫描每个仓库体积与 Git 状态，扫到即增量流式推送
             let gitBin = GitRepositoryCleanPlugin.findUsableGitBinary()
-            let pool = OperationQueue()
-            pool.name = "com.brewmanager.git.scanpool"
-            pool.maxConcurrentOperationCount = 5
-            pool.qualityOfService = .userInitiated
+            let scanGroup = DispatchGroup()
 
             let lock = NSLock()
             var repos: [GitRepoInfo] = []
@@ -185,9 +182,8 @@ final class GitCore {
             let total = repoPaths.count
 
             for repoPath in repoPaths {
-                pool.addOperation {
+                SharedScanPool.shared.enqueue({
                     guard !token.isCancelled else { return }
-                    FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
                     let info = self.measureSingleRepo(repoPath: repoPath, gitBin: gitBin, force: force, token: token)
                     guard !token.isCancelled else { return }
 
@@ -219,9 +215,9 @@ final class GitCore {
                             customFolders: nil
                         ))
                     }
-                }
+                }, group: scanGroup)
             }
-            pool.waitUntilAllOperationsAreFinished()
+            scanGroup.wait()
 
             st.lock.lock()
             let stillLatest = (st.generation == gen) && !token.isCancelled
@@ -260,6 +256,44 @@ final class GitCore {
         )
     }
 
+    private func measureGitDirSizesSinglePass(
+        gitDir: String,
+        force: Bool,
+        token: ScanCancellationToken?
+    ) -> (gitSize: Int64, packSize: Int64, lfsSize: Int64) {
+        let scanRes: FastScanResult
+        if force {
+            scanRes = FastAPFSScanner.shared.scanDirectory(
+                at: gitDir,
+                token: token,
+                maxEntries: 600_000,
+                maxDepth: 24,
+                collectTopLevelChildren: true,
+                mode: .sizeOnly
+            )
+            if !scanRes.wasCancelled && !scanRes.hitScanLimit {
+                UnifiedScanCache.shared.store(path: gitDir, result: scanRes, mode: .sizeOnly)
+            }
+        } else {
+            scanRes = UnifiedScanCache.shared.getOrScan(
+                at: gitDir,
+                mode: .sizeOnly,
+                collectTopLevelChildren: true,
+                token: token
+            )
+        }
+        var packSize: Int64 = 0
+        var lfsSize: Int64 = 0
+        for child in scanRes.topLevelChildren {
+            if child.name == "objects" {
+                packSize = child.allocatedSize
+            } else if child.name == "lfs" {
+                lfsSize = child.allocatedSize
+            }
+        }
+        return (scanRes.totalAllocatedSize, packSize, lfsSize)
+    }
+
     private func measureSingleRepo(
         repoPath: String,
         gitBin: String?,
@@ -267,21 +301,7 @@ final class GitCore {
         token: ScanCancellationToken?
     ) -> GitRepoInfo {
         let gitDir = (repoPath as NSString).appendingPathComponent(".git")
-        let gitSize = FastAPFSScanner.shared.fastDirectorySize(
-            at: gitDir,
-            token: token,
-            useCache: !force,
-            maxEntries: 600_000,
-            maxDepth: 24
-        )
-        let objectsDir = (gitDir as NSString).appendingPathComponent("objects")
-        let packSize = fm.fileExists(atPath: objectsDir)
-            ? FastAPFSScanner.shared.fastDirectorySize(at: objectsDir, token: token, useCache: !force, maxEntries: 400_000, maxDepth: 12)
-            : 0
-        let lfsDir = (gitDir as NSString).appendingPathComponent("lfs/objects")
-        let lfsSize = fm.fileExists(atPath: lfsDir)
-            ? FastAPFSScanner.shared.fastDirectorySize(at: lfsDir, token: token, useCache: !force, maxEntries: 200_000, maxDepth: 12)
-            : 0
+        let (gitSize, packSize, lfsSize) = measureGitDirSizesSinglePass(gitDir: gitDir, force: force, token: token)
 
         let modDate = (try? URL(fileURLWithPath: gitDir).resourceValues(forKeys: [.contentModificationDateKey]))?
             .contentModificationDate?.timeIntervalSince1970
@@ -320,7 +340,27 @@ final class GitCore {
         )
     }
 
-    // MARK: - 按时间范围清理 / 瘦身
+    // MARK: - 安全瘦身（红线清零：仅允许 maintenance / lfs-prune --verify-remote / worktree-prune）
+
+    private func activeGitOperationReason(gitDir: String) -> String? {
+        let markers: [(rel: String, label: String)] = [
+            ("index.lock", "存在活跃 index.lock"),
+            ("HEAD.lock", "存在活跃 HEAD.lock"),
+            ("shallow.lock", "存在活跃 shallow.lock"),
+            ("packed-refs.lock", "存在活跃 packed-refs.lock"),
+            ("gc.pid", "存在活跃 gc.pid"),
+            ("MERGE_HEAD", "正在进行 git merge"),
+            ("rebase-merge", "正在进行 git rebase"),
+            ("rebase-apply", "正在进行 git rebase/am")
+        ]
+        for m in markers {
+            let p = (gitDir as NSString).appendingPathComponent(m.rel)
+            if fm.fileExists(atPath: p) {
+                return m.label
+            }
+        }
+        return nil
+    }
 
     func cleanRepos(
         repoPaths: [String],
@@ -329,114 +369,86 @@ final class GitCore {
         onLine: @escaping (String) -> Void,
         completion: @escaping (Int, Int64) -> Void
     ) {
+        guard ActionRunner.shared.acquireLock() else {
+            onLine("⚠ 已有其他清理或包管理操作正在执行，请稍后再试")
+            completion(1, 0)
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { ActionRunner.shared.releaseLock() }
             FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
-            _ = self.findGitBinary()
-            var totalFreed: Int64 = 0
-            var failed = 0
-
-            let expireArg: String
-            let rangeLabel: String
-            switch timeRange {
-            case "7d":
-                expireArg = "7.days.ago"
-                rangeLabel = "7 天前"
-            case "30d":
-                expireArg = "30.days.ago"
-                rangeLabel = "30 天前"
-            case "90d":
-                expireArg = "90.days.ago"
-                rangeLabel = "90 天前"
-            case "365d":
-                expireArg = "365.days.ago"
-                rangeLabel = "1 年前"
-            default:
-                expireArg = "now"
-                rangeLabel = "全部过期缓存"
-            }
-
-            if cleanMode == "remove-git" {
-                var batch = CleanQuarantineManager.shared.beginBatch(storageMode: .quarantine)
-                for repoPath in repoPaths {
-                    let stdRepo = URL(fileURLWithPath: repoPath).standardizedFileURL.path
-                    guard self.isAllowedSearchFolder(stdRepo) else {
-                        onLine("⚠ 安全拦截：跳过受保护路径 \(stdRepo)")
-                        failed += 1
-                        continue
-                    }
-                    let gitDir = (stdRepo as NSString).appendingPathComponent(".git")
-                    guard self.fm.fileExists(atPath: gitDir) else { continue }
-                    let beforeSize = FastAPFSScanner.shared.fastDirectorySize(at: gitDir, useCache: false)
-                    do {
-                        let tx = try CleanQuarantineManager.shared.stageEntry(
-                            batchId: batch.batchId,
-                            originalPath: gitDir,
-                            itemId: "git:\(stdRepo)",
-                            appId: "git",
-                            appName: (stdRepo as NSString).lastPathComponent,
-                            category: "git",
-                            size: beforeSize,
-                            storageMode: .quarantine
-                        )
-                        batch.items.append(tx)
-                        totalFreed += beforeSize
-                        CleanScanCache.shared.invalidatePaths([gitDir])
-                        onLine("✓ 已将 \((stdRepo as NSString).lastPathComponent)/.git 移入隔离区（可一键还原）")
-                    } catch {
-                        failed += 1
-                        onLine("✗ 移除失败 \(gitDir)：\(error.localizedDescription)")
-                    }
-                }
-                if !batch.items.isEmpty {
-                    batch.summary = "清理 Git 历史（\(batch.items.count) 个仓库）"
-                    CleanQuarantineManager.shared.commitBatch(batch)
-                    onLine("ℹ 批次号：\(batch.batchId) · 可在「恢复中心」一键还原 .git")
-                }
-                completion(failed == 0 ? 0 : 1, totalFreed)
-                return
-            }
 
             guard let gitBin = GitRepositoryCleanPlugin.findUsableGitBinary() else {
-                onLine("✗ 未找到 git 可执行文件")
+                onLine("✗ 未找到可用的 git 可执行文件")
                 completion(1, 0)
                 return
             }
 
+            var totalFreed: Int64 = 0
+            var failed = 0
+
             for repoPath in repoPaths {
-                let stdRepo = URL(fileURLWithPath: repoPath).standardizedFileURL.path
+                let stdRepo = PathSafetyFirewall.lexicalCleanPath(repoPath)
                 let gitDir = (stdRepo as NSString).appendingPathComponent(".git")
-                guard self.isAllowedSearchFolder(stdRepo), self.fm.fileExists(atPath: gitDir) else { continue }
+                guard self.isAllowedSearchFolder(stdRepo),
+                      !PathSafetyFirewall.isCloudSyncedPath(stdRepo),
+                      self.fm.fileExists(atPath: gitDir) else {
+                    onLine("⚠ 安全拦截：跳过受保护或云盘同步路径 \(stdRepo)")
+                    failed += 1
+                    continue
+                }
+
+                if let activeReason = self.activeGitOperationReason(gitDir: gitDir) {
+                    onLine("⚠ 跳过 \(stdRepo)：\(activeReason)")
+                    failed += 1
+                    continue
+                }
 
                 let repoName = (stdRepo as NSString).lastPathComponent
-                let beforeSize = FastAPFSScanner.shared.fastDirectorySize(at: gitDir, useCache: false)
-                onLine("正在瘦身 \(repoName)（清理范围：\(rangeLabel)）…")
+                let beforeSize = UnifiedScanCache.shared.directorySize(at: gitDir, useCache: false)
 
-                _ = try? self.runner.runTool(
-                    gitBin,
-                    ["-C", stdRepo, "reflog", "expire", "--expire=\(expireArg)", "--expire-unreachable=\(expireArg)", "--all"],
-                    timeout: 30
-                )
-                let gcRes = try? self.runner.runTool(
-                    gitBin,
-                    ["-C", stdRepo, "gc", "--prune=\(expireArg)"],
-                    timeout: 120
-                )
-                if gcRes?.succeeded != true {
-                    failed += 1
-                    onLine("⚠ \(repoName) git gc 执行异常：\(gcRes?.combined ?? "未知错误")")
+                switch cleanMode {
+                case "lfs-prune":
+                    let lfsSafety = GitRepositoryCleanPlugin().evaluateGitLFSSafety(repoPath: stdRepo, gitBin: gitBin)
+                    guard lfsSafety.canPrune else {
+                        onLine("⚠ 安全拦截 Git LFS 清理（\(lfsSafety.blockReason ?? "不满足远端校验条件")）：\(repoName)")
+                        failed += 1
+                        continue
+                    }
+                    onLine("正在安全清理 \(repoName) 已推送远端的 LFS 缓存…")
+                    let res = try? self.runner.runTool(gitBin, ["-C", stdRepo, "lfs", "prune", "--verify-remote", "--when-unverified=halt"], timeout: 120)
+                    if res?.succeeded != true {
+                        failed += 1
+                        onLine("⚠ \(repoName) git lfs prune 失败：\(res?.combined ?? "未知错误")")
+                    }
+                case "worktree-prune":
+                    onLine("正在清理 \(repoName) 超过 14 天的失效 worktree 引用…")
+                    let res = try? self.runner.runTool(gitBin, ["-C", stdRepo, "worktree", "prune", "--expire=14.days.ago"], timeout: 30)
+                    if res?.succeeded != true {
+                        failed += 1
+                        onLine("⚠ \(repoName) git worktree prune 失败：\(res?.combined ?? "未知错误")")
+                    }
+                default:
+                    onLine("正在安全维护 \(repoName)（增量打包松散对象，保留 reflog 与历史提交）…")
+                    let maint = try? self.runner.runTool(
+                        gitBin,
+                        ["-C", stdRepo, "maintenance", "run", "--task=loose-objects", "--task=incremental-repack", "--task=pack-refs"],
+                        timeout: 120
+                    )
+                    if maint?.succeeded != true {
+                        let gc = try? self.runner.runTool(gitBin, ["-C", stdRepo, "gc", "--quiet"], timeout: 120)
+                        if gc?.succeeded != true {
+                            failed += 1
+                            onLine("⚠ \(repoName) git 维护失败：\(gc?.combined ?? maint?.combined ?? "未知错误")")
+                        }
+                    }
                 }
 
-                // 若存在 .git/lfs/objects，按时间范围清理本地可重拉的 LFS 缓存文件
-                let lfsObjects = (gitDir as NSString).appendingPathComponent("lfs/objects")
-                if self.fm.fileExists(atPath: lfsObjects) {
-                    self.pruneLfsObjects(at: lfsObjects, timeRange: timeRange, onLine: onLine, repoName: repoName)
-                }
-
-                CleanScanCache.shared.invalidatePaths([gitDir])
-                let afterSize = FastAPFSScanner.shared.fastDirectorySize(at: gitDir, useCache: false)
+                UnifiedScanCache.shared.invalidatePaths([gitDir])
+                let afterSize = UnifiedScanCache.shared.directorySize(at: gitDir, useCache: false)
                 let freed = max(Int64(0), beforeSize - afterSize)
                 totalFreed += freed
-                onLine("✓ \(repoName) 完成瘦身（释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))）")
+                onLine("✓ \(repoName) 完成安全瘦身（释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))）")
             }
 
             completion(failed == 0 ? 0 : 1, totalFreed)
@@ -469,39 +481,5 @@ final class GitCore {
             }
         }
         return found
-    }
-
-    private func pruneLfsObjects(at lfsObjectsDir: String, timeRange: String, onLine: (String) -> Void, repoName: String) {
-        let cutoffDays: Double?
-        switch timeRange {
-        case "7d": cutoffDays = 7
-        case "30d": cutoffDays = 30
-        case "90d": cutoffDays = 90
-        case "365d": cutoffDays = 365
-        default: cutoffDays = nil
-        }
-        let now = Date().timeIntervalSince1970
-        guard let enumerator = fm.enumerator(atPath: lfsObjectsDir) else { return }
-        var removed = 0
-        for case let rel as String in enumerator {
-            let full = (lfsObjectsDir as NSString).appendingPathComponent(rel)
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else { continue }
-            if let days = cutoffDays {
-                let attrs = try? fm.attributesOfItem(atPath: full)
-                let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? now
-                if (now - mtime) < days * 86400 { continue }
-            }
-            if (try? fm.removeItem(atPath: full)) != nil {
-                removed += 1
-            }
-        }
-        if removed > 0 {
-            onLine("  · \(repoName)：已清理 \(removed) 个本地 LFS 缓存对象")
-        }
-    }
-
-    private func findGitBinary() -> String? {
-        ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"].first { fm.isExecutableFile(atPath: $0) }
     }
 }

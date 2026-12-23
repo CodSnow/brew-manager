@@ -149,15 +149,11 @@ final class NpmCore {
 
         var results: [ToolDataEntry?] = Array(repeating: nil, count: candidates.count)
         let lock = NSLock()
-        let pool = OperationQueue()
-        pool.name = "com.brewmanager.npm.gitnexus"
-        pool.maxConcurrentOperationCount = 5
-        pool.qualityOfService = .userInitiated
+        let scanGroup = DispatchGroup()
 
         for (idx, c) in candidates.enumerated() {
-            pool.addOperation {
+            SharedScanPool.shared.enqueue({
                 if token?.isCancelled == true { return }
-                FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
                 let size = FastAPFSScanner.shared.fastDirectorySize(
                     at: c.dataDir,
                     token: token,
@@ -181,9 +177,9 @@ final class NpmCore {
                 lock.lock()
                 results[idx] = entry
                 lock.unlock()
-            }
+            }, group: scanGroup)
         }
-        pool.waitUntilAllOperationsAreFinished()
+        scanGroup.wait()
         if token?.isCancelled == true { return [] }
 
         let sorted = results.compactMap { $0 }.sorted { $0.size > $1.size }
@@ -299,14 +295,9 @@ final class NpmCore {
 
         let stdDir = standardize(entry.dataDir)
         let allowed = stateQueue.sync { scannedGitnexusDirs.contains(stdDir) }
-        let homeReal = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
-        let parentReal = URL(fileURLWithPath: (stdDir as NSString).deletingLastPathComponent).resolvingSymlinksInPath().path
-        let leafName = (stdDir as NSString).lastPathComponent
 
         guard allowed,
-              leafName == ".gitnexus",
-              parentReal.hasPrefix(homeReal + "/"),
-              !CleanSafetyGuard.shared.isDangerousFileObject(stdDir) else {
+              PathSafetyFirewall.validate(stdDir, scope: .gitnexusData) else {
             onLine("⚠ 安全拦截：拒绝清理非受控或未经扫描的索引路径 \(entry.dataDir)")
             ActionRunner.shared.releaseLock()
             completion(1)

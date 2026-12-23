@@ -122,8 +122,7 @@ final class SkeletonQuarantineExecutor: CleanExecutor {
 
         guard guarder.isSafeCleanPath(item.path),
               !guarder.isDangerousFileObject(item.path),
-              !context.liveFastRuntime.hasOpenHandleFast(under: item.path),
-              !context.liveRuntime.hasOpenHandle(under: item.path) else {
+              !context.liveFastRuntime.hasOpenHandleFast(under: item.path) else {
             context.onLine("⚠ 安全拦截：已跳过危险或占用路径 \(item.path)")
             return false
         }

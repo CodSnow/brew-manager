@@ -2,35 +2,93 @@ import Foundation
 import CoreServices
 import AppKit
 
-/// 基于 macOS 目录级 FSEvents 的定向失效扫描缓存
+typealias UnifiedScanCache = CleanScanCache
+
+/// 基于 macOS 目录级 FSEvents 的定向失效扫描缓存（UnifiedScanCache：零 syscall 归一化 + L1 有界淘汰 + Single-Flight + L2 持久化断点续传）
 final class CleanScanCache {
 
     static let shared = CleanScanCache()
 
     private struct CachedScan {
         let result: FastScanResult
-        let cachedAt: Double
+        let mode: FastScanMode
+        let costBytes: Int
+        var lastAccessTick: UInt64
+    }
+
+    private struct PersistedEntry: Codable {
+        let key: String
+        let allocatedSize: Int64
+        let privateSize: Int64
+        let sharedCloneBytes: Int64
+        let leafFileCount: Int
+        let latestLeafModifiedAt: Double?
+        let datalessFileCount: Int
+        let containsSocketOrDataless: Bool
+        let permissionDeniedCount: Int
+    }
+
+    private struct PersistedSnapshot: Codable {
+        let schemaVersion: Int
+        let volumeUUID: String
+        let lastEventId: UInt64
+        let entries: [PersistedEntry]
     }
 
     private let lock = NSLock()
     private var entries: [String: CachedScan] = [:]
-    private let maxAgeSeconds: TimeInterval = 10 * 60 // 最长 10 分钟强制兜底失效
+    private var inFlight: [String: DispatchGroup] = [:]
+    private var accessTick: UInt64 = 0
+    private var currentCostBytes: Int = 0
+
+    private let maxEntries: Int = 512
+    private let maxCostBytes: Int = 8 * 1024 * 1024
+    private let maxStoredChildrenPerDir: Int = 200
+
+    private let prefixRewrites: [(from: String, to: String)]
     private let watchQueue = DispatchQueue(label: "com.brewmanager.clean.fsevents", qos: .utility)
     private var eventStream: FSEventStreamRef?
+    private var lastSeenEventId: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+    private var currentVolumeUUID: String = ""
 
-    private init() {}
+    private init() {
+        var rewrites: [(String, String)] = []
+        let candidates = ["/var", "/tmp", "/etc", NSHomeDirectory(), "/Applications", "/opt/homebrew", "/usr/local"]
+        for c in candidates {
+            let std = (c as NSString).standardizingPath
+            let real = URL(fileURLWithPath: std).resolvingSymlinksInPath().path
+            if std != real {
+                rewrites.append((std.lowercased(), real.lowercased()))
+            }
+        }
+        rewrites.sort { $0.0.count > $1.0.count }
+        self.prefixRewrites = rewrites
+    }
 
     deinit {
         stopWatching()
     }
 
-    /// 应用启动后开启目录级 FSEvents 监听，仅在目录发生变更时定向剔除受影响缓存
+    private static var persistentCacheURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches")
+        return base.appendingPathComponent("BrewManager/unified-scan-cache-v1.json")
+    }
+
+    /// 应用启动后开启目录级 FSEvents 监听（支持从 L2 磁盘缓存恢复并按 sinceWhen 增量回放）
     func startWatching() {
+        startWatchingWithPersistentReplay()
+    }
+
+    func startWatchingWithPersistentReplay() {
         watchQueue.async { [weak self] in
             guard let self, self.eventStream == nil else { return }
             let candidateRoots = Self.allModuleWatchRoots()
-
             guard !candidateRoots.isEmpty else { return }
+
+            let volUUID = self.readRootVolumeUUID()
+            self.currentVolumeUUID = volUUID
+            let sinceWhen = self.loadPersistedCacheIfValid(expectedVolumeUUID: volUUID)
 
             var context = FSEventStreamContext(
                 version: 0,
@@ -40,35 +98,54 @@ final class CleanScanCache {
                 copyDescription: nil
             )
 
-            let callback: FSEventStreamCallback = { _, clientInfo, numEvents, eventPaths, eventFlags, _ in
+            let callback: FSEventStreamCallback = { _, clientInfo, numEvents, eventPaths, eventFlags, eventIds in
                 guard let clientInfo else { return }
                 let cache = Unmanaged<CleanScanCache>.fromOpaque(clientInfo).takeUnretainedValue()
                 guard let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] else { return }
+                var maxId: FSEventStreamEventId = 0
                 for i in 0..<numEvents {
                     let flags = eventFlags[i]
-                    let path = URL(fileURLWithPath: paths[i]).resolvingSymlinksInPath().path
+                    let eid = eventIds[i]
+                    if eid > maxId { maxId = eid }
+                    let path = cache.normalizeKeyZeroSyscall(paths[i])
                     let mustRescanAll = (flags & UInt32(kFSEventStreamEventFlagRootChanged)) != 0
                         || (flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs)) != 0
                     cache.invalidate(affectedPath: path, broadSubtree: mustRescanAll)
                 }
+                if maxId > 0 {
+                    cache.lock.lock()
+                    if maxId > cache.lastSeenEventId { cache.lastSeenEventId = maxId }
+                    cache.lock.unlock()
+                }
             }
 
-            // 刻意不开启 kFSEventStreamCreateFlagFileEvents：采用目录级事件聚合，大幅降低高频写盘时的回调开销
             let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer)
             guard let stream = FSEventStreamCreate(
                 kCFAllocatorDefault,
                 callback,
                 &context,
                 candidateRoots as CFArray,
-                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-                0.5, // 500ms 批量防抖聚合
+                sinceWhen,
+                0.5,
                 flags
             ) else { return }
 
             FSEventStreamSetDispatchQueue(stream, self.watchQueue)
             FSEventStreamStart(stream)
             self.eventStream = stream
+
+            let curId = FSEventsGetCurrentEventId()
+            self.lock.lock()
+            if self.lastSeenEventId == FSEventStreamEventId(kFSEventStreamEventIdSinceNow) {
+                self.lastSeenEventId = curId
+            }
+            self.lock.unlock()
         }
+    }
+
+    func flushToDiskAndStop() {
+        savePersistedCache()
+        stopWatching()
     }
 
     func stopWatching() {
@@ -82,54 +159,271 @@ final class CleanScanCache {
         }
     }
 
-    func lookup(path: String) -> FastScanResult? {
-        let key = normalizeKey(path)
-        let now = Date().timeIntervalSince1970
+    func evictMemory(aggressive: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        guard let hit = entries[key] else { return nil }
-        if (now - hit.cachedAt) > maxAgeSeconds {
-            entries.removeValue(forKey: key)
+        if aggressive {
+            entries.removeAll()
+            currentCostBytes = 0
+        } else {
+            let targetCost = maxCostBytes / 2
+            evictIfNeededLocked(targetEntries: maxEntries / 2, targetCostBytes: targetCost)
+        }
+    }
+
+    func directorySize(at path: String, token: ScanCancellationToken? = nil, useCache: Bool = true) -> Int64 {
+        if !useCache {
+            return FastAPFSScanner.shared.scanDirectory(
+                at: path, token: token, maxEntries: 1_500_000, maxDepth: 32, collectTopLevelChildren: false, mode: .sizeOnly
+            ).totalAllocatedSize
+        }
+        return getOrScan(at: path, mode: .sizeOnly, collectTopLevelChildren: false, token: token).totalAllocatedSize
+    }
+
+    func getOrScan(
+        at path: String,
+        mode: FastScanMode = .cleanAudit,
+        collectTopLevelChildren: Bool = true,
+        token: ScanCancellationToken? = nil
+    ) -> FastScanResult {
+        if let hit = lookup(path: path, requiredMode: mode) {
+            if !collectTopLevelChildren || !hit.topLevelChildren.isEmpty || hit.leafFileCount == 0 {
+                return hit
+            }
+        }
+
+        let key = normalizeKeyZeroSyscall(path) + (collectTopLevelChildren ? "#c" : "#s")
+        lock.lock()
+        if let existingGroup = inFlight[key] {
+            lock.unlock()
+            existingGroup.wait()
+            if let hit = lookup(path: path, requiredMode: mode) {
+                return hit
+            }
+        } else {
+            let g = DispatchGroup()
+            g.enter()
+            inFlight[key] = g
+            lock.unlock()
+            defer {
+                lock.lock()
+                inFlight.removeValue(forKey: key)
+                lock.unlock()
+                g.leave()
+            }
+            let res = FastAPFSScanner.shared.scanDirectory(
+                at: path,
+                token: token,
+                maxEntries: 1_500_000,
+                maxDepth: 32,
+                collectTopLevelChildren: collectTopLevelChildren,
+                mode: mode
+            )
+            store(path: path, result: res, mode: mode)
+            return res
+        }
+
+        return FastAPFSScanner.shared.scanDirectory(
+            at: path,
+            token: token,
+            maxEntries: 1_500_000,
+            maxDepth: 32,
+            collectTopLevelChildren: collectTopLevelChildren,
+            mode: mode
+        )
+    }
+
+    func lookup(path: String, requiredMode: FastScanMode = .cleanAudit) -> FastScanResult? {
+        let key = normalizeKeyZeroSyscall(path)
+        lock.lock()
+        defer { lock.unlock() }
+        guard var hit = entries[key] else { return nil }
+        if requiredMode == .cleanAudit && hit.mode == .sizeOnly {
             return nil
         }
+        accessTick &+= 1
+        hit.lastAccessTick = accessTick
+        entries[key] = hit
         return hit.result
     }
 
-    func store(path: String, result: FastScanResult) {
+    func store(path: String, result: FastScanResult, mode: FastScanMode = .cleanAudit) {
         // 被取消或触及上限的不完整结果不写入缓存
         guard !result.wasCancelled, !result.hitScanLimit else { return }
-        let key = normalizeKey(path)
+        let key = normalizeKeyZeroSyscall(path)
+
+        var storedResult = result
+        if storedResult.topLevelChildren.count > maxStoredChildrenPerDir {
+            let truncated = Array(
+                storedResult.topLevelChildren
+                    .sorted { $0.allocatedSize > $1.allocatedSize }
+                    .prefix(maxStoredChildrenPerDir)
+            )
+            storedResult = FastScanResult(
+                totalAllocatedSize: storedResult.totalAllocatedSize,
+                totalPrivateSize: storedResult.totalPrivateSize,
+                sharedCloneBytes: storedResult.sharedCloneBytes,
+                latestLeafModifiedAt: storedResult.latestLeafModifiedAt,
+                leafFileCount: storedResult.leafFileCount,
+                datalessFileCount: storedResult.datalessFileCount,
+                containsSocketOrDataless: storedResult.containsSocketOrDataless,
+                permissionDeniedCount: storedResult.permissionDeniedCount,
+                permissionDeniedPaths: Array(storedResult.permissionDeniedPaths.prefix(10)),
+                hitScanLimit: storedResult.hitScanLimit,
+                wasCancelled: storedResult.wasCancelled,
+                topLevelChildren: truncated
+            )
+        }
+
+        let cost = 256 + storedResult.topLevelChildren.count * 128
+
         lock.lock()
-        entries[key] = CachedScan(result: result, cachedAt: Date().timeIntervalSince1970)
+        if let old = entries[key] {
+            currentCostBytes = max(0, currentCostBytes - old.costBytes)
+        }
+        accessTick &+= 1
+        entries[key] = CachedScan(result: storedResult, mode: mode, costBytes: cost, lastAccessTick: accessTick)
+        currentCostBytes += cost
+        evictIfNeededLocked(targetEntries: maxEntries, targetCostBytes: maxCostBytes)
         lock.unlock()
     }
 
+    private func evictIfNeededLocked(targetEntries: Int, targetCostBytes: Int) {
+        guard entries.count > targetEntries || currentCostBytes > targetCostBytes else { return }
+        let sortedKeys = entries.sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }.map { $0.key }
+        for k in sortedKeys {
+            if entries.count <= targetEntries && currentCostBytes <= targetCostBytes { break }
+            if let removed = entries.removeValue(forKey: k) {
+                currentCostBytes = max(0, currentCostBytes - removed.costBytes)
+            }
+        }
+    }
+
     func invalidate(affectedPath: String, broadSubtree: Bool = false) {
-        let lowerEvent = normalizeKey(affectedPath)
+        let lowerEvent = normalizeKeyZeroSyscall(affectedPath)
         let eventPrefix = lowerEvent.hasSuffix("/") ? lowerEvent : lowerEvent + "/"
         lock.lock()
         defer { lock.unlock() }
-        if broadSubtree && lowerEvent == normalizeKey(NSHomeDirectory()) {
+        if broadSubtree && lowerEvent == normalizeKeyZeroSyscall(NSHomeDirectory()) {
             entries.removeAll()
+            currentCostBytes = 0
             return
         }
-        entries = entries.filter { (cachedKey, _) in
+        var kept: [String: CachedScan] = [:]
+        var newCost = 0
+        for (cachedKey, val) in entries {
             let cachedPrefix = cachedKey.hasSuffix("/") ? cachedKey : cachedKey + "/"
-            // 变动发生在缓存目录内部，或变动发生在缓存目录本身/祖先路径，均精准失效
             let insideCached = (lowerEvent == cachedKey) || lowerEvent.hasPrefix(cachedPrefix)
             let ancestorChanged = cachedKey.hasPrefix(eventPrefix)
-            return !(insideCached || ancestorChanged)
+            if !(insideCached || ancestorChanged) {
+                kept[cachedKey] = val
+                newCost += val.costBytes
+            }
         }
+        entries = kept
+        currentCostBytes = newCost
     }
 
     func invalidateAll() {
         lock.lock()
         entries.removeAll()
+        currentCostBytes = 0
         lock.unlock()
     }
 
-    private func normalizeKey(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().path.lowercased()
+    /// 零 syscall 路径归一化：通过启动预计算前缀映射取代每次 resolvingSymlinksInPath()
+    func normalizeKeyZeroSyscall(_ path: String) -> String {
+        var std = (path as NSString).standardizingPath.lowercased()
+        if std.count > 1 && std.hasSuffix("/") {
+            std.removeLast()
+        }
+        for rw in prefixRewrites {
+            if std == rw.from {
+                return rw.to
+            }
+            if std.hasPrefix(rw.from + "/") {
+                return rw.to + String(std.dropFirst(rw.from.count))
+            }
+        }
+        return std
+    }
+
+    private func readRootVolumeUUID() -> String {
+        var st = stat()
+        guard stat("/", &st) == 0 else { return "" }
+        guard let cfUUID = FSEventsCopyUUIDForDevice(st.st_dev) else { return "" }
+        let str = CFUUIDCreateString(kCFAllocatorDefault, cfUUID) as String? ?? ""
+        return str
+    }
+
+    private func loadPersistedCacheIfValid(expectedVolumeUUID: String) -> FSEventStreamEventId {
+        let url = Self.persistentCacheURL
+        guard let data = try? Data(contentsOf: url),
+              let snap = try? JSONDecoder().decode(PersistedSnapshot.self, from: data),
+              snap.schemaVersion == 1,
+              !expectedVolumeUUID.isEmpty,
+              snap.volumeUUID == expectedVolumeUUID,
+              snap.lastEventId > 0 else {
+            return FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+        }
+        let curId = FSEventsGetCurrentEventId()
+        guard snap.lastEventId <= curId else {
+            return FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+        }
+
+        lock.lock()
+        for e in snap.entries.prefix(maxEntries) {
+            let res = FastScanResult(
+                totalAllocatedSize: e.allocatedSize,
+                totalPrivateSize: e.privateSize,
+                sharedCloneBytes: e.sharedCloneBytes,
+                latestLeafModifiedAt: e.latestLeafModifiedAt,
+                leafFileCount: e.leafFileCount,
+                datalessFileCount: e.datalessFileCount,
+                containsSocketOrDataless: e.containsSocketOrDataless,
+                permissionDeniedCount: e.permissionDeniedCount,
+                permissionDeniedPaths: [],
+                hitScanLimit: false,
+                wasCancelled: false,
+                topLevelChildren: []
+            )
+            accessTick &+= 1
+            entries[e.key] = CachedScan(result: res, mode: .sizeOnly, costBytes: 256, lastAccessTick: accessTick)
+            currentCostBytes += 256
+        }
+        lastSeenEventId = snap.lastEventId
+        lock.unlock()
+        return snap.lastEventId
+    }
+
+    private func savePersistedCache() {
+        let url = Self.persistentCacheURL
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        lock.lock()
+        let eid = lastSeenEventId
+        let uuid = currentVolumeUUID
+        let persisted = entries.prefix(maxEntries).map { (k, v) in
+            PersistedEntry(
+                key: k,
+                allocatedSize: v.result.totalAllocatedSize,
+                privateSize: v.result.totalPrivateSize,
+                sharedCloneBytes: v.result.sharedCloneBytes,
+                leafFileCount: v.result.leafFileCount,
+                latestLeafModifiedAt: v.result.latestLeafModifiedAt,
+                datalessFileCount: v.result.datalessFileCount,
+                containsSocketOrDataless: v.result.containsSocketOrDataless,
+                permissionDeniedCount: v.result.permissionDeniedCount
+            )
+        }
+        lock.unlock()
+
+        guard !uuid.isEmpty, eid > 0, eid != FSEventStreamEventId(kFSEventStreamEventIdSinceNow) else { return }
+        let snap = PersistedSnapshot(schemaVersion: 1, volumeUUID: uuid, lastEventId: eid, entries: persisted)
+        if let data = try? JSONEncoder().encode(snap) {
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     /// 返回覆盖全部功能模块（垃圾清理 + Brew Cellar/Caskroom + 桌面应用 + npm）的目录级监听根列表

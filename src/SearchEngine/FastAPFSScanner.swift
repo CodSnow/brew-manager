@@ -64,20 +64,15 @@ struct FastScanResult {
     }
 }
 
-/// 基于 macOS getattrlistbulk(2) 的迭代式、低 I/O、零云下载高性能安全扫描引擎
+enum FastScanMode {
+    case sizeOnly
+    case cleanAudit
+}
+
+/// 基于 macOS getattrlistbulk(2) 的迭代式、低 I/O、零云下载高性能安全扫描引擎（V2）
 final class FastAPFSScanner {
 
     static let shared = FastAPFSScanner()
-
-    private struct FileIdentity: Hashable {
-        let devId: dev_t
-        let fileId: UInt64
-    }
-
-    private struct CloneIdentity: Hashable {
-        let devId: dev_t
-        let cloneId: UInt64
-    }
 
     private struct PendingDir {
         let path: String
@@ -122,7 +117,8 @@ final class FastAPFSScanner {
         token: ScanCancellationToken? = nil,
         maxEntries: Int = 120_000,
         maxDepth: Int = 16,
-        collectTopLevelChildren: Bool = true
+        collectTopLevelChildren: Bool = true,
+        mode: FastScanMode = .cleanAudit
     ) -> FastScanResult {
         let rootPath = URL(fileURLWithPath: rawPath).standardizedFileURL.path
         var result = FastScanResult(
@@ -181,9 +177,9 @@ final class FastAPFSScanner {
         }
 
         let rootDevId = rootSt.st_dev
-        var visitedDirs = Set<FileIdentity>([FileIdentity(devId: rootDevId, fileId: rootSt.st_ino)])
-        var seenHardlinks = Set<FileIdentity>()
-        var seenFullClones = Set<CloneIdentity>()
+        var visitedDirs = Set<UInt64>([rootSt.st_ino])
+        var seenHardlinks = Set<UInt64>()
+        var seenFullClones = Set<UInt64>()
 
         // 2. 迭代队列（每次仅打开 1 个目录 FD，彻底杜绝深层递归引发的 EMFILE）
         var stack: [PendingDir] = [PendingDir(path: rootPath, depth: 0, topChildIndex: nil)]
@@ -205,25 +201,53 @@ final class FastAPFSScanner {
                 break
             }
 
-            readSingleDirectory(
-                current,
-                rootDevId: rootDevId,
-                maxEntries: maxEntries,
-                maxDepth: maxDepth,
-                collectTopLevelChildren: collectTopLevelChildren,
-                token: token,
-                rawBuffer: rawBuffer,
-                useExtendedAttrs: &useExtendedAttrs,
-                scannedCount: &scannedCount,
-                visitedDirs: &visitedDirs,
-                seenHardlinks: &seenHardlinks,
-                seenFullClones: &seenFullClones,
-                stack: &stack,
-                result: &result
-            )
+            autoreleasepool {
+                readSingleDirectory(
+                    current,
+                    rootDevId: rootDevId,
+                    maxEntries: maxEntries,
+                    maxDepth: maxDepth,
+                    collectTopLevelChildren: collectTopLevelChildren,
+                    mode: mode,
+                    token: token,
+                    rawBuffer: rawBuffer,
+                    useExtendedAttrs: &useExtendedAttrs,
+                    scannedCount: &scannedCount,
+                    visitedDirs: &visitedDirs,
+                    seenHardlinks: &seenHardlinks,
+                    seenFullClones: &seenFullClones,
+                    stack: &stack,
+                    result: &result
+                )
+            }
         }
 
         return result
+    }
+
+    @inline(__always)
+    private func isDotOrDotDot(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        if bytes.count == 1 && bytes[0] == 0x2E { return true }
+        if bytes.count == 2 && bytes[0] == 0x2E && bytes[1] == 0x2E { return true }
+        return false
+    }
+
+    @inline(__always)
+    private func hasIcloudSuffix(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        // ".icloud" = [0x2E, 0x69, 0x63, 0x6C, 0x6F, 0x75, 0x64]
+        guard bytes.count >= 7 else { return false }
+        let base = bytes.count - 7
+        return bytes[base] == 0x2E && bytes[base + 1] == 0x69 && bytes[base + 2] == 0x63
+            && bytes[base + 3] == 0x6C && bytes[base + 4] == 0x6F && bytes[base + 5] == 0x75
+            && bytes[base + 6] == 0x64
+    }
+
+    @inline(__always)
+    private func isDSStore(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        // ".DS_Store" (9 bytes)
+        guard bytes.count == 9 else { return false }
+        return bytes[0] == 0x2E && bytes[1] == 0x44 && bytes[2] == 0x53 && bytes[3] == 0x5F
+            && bytes[4] == 0x53 && bytes[5] == 0x74 && bytes[6] == 0x6F && bytes[7] == 0x72 && bytes[8] == 0x65
     }
 
     private func readSingleDirectory(
@@ -232,13 +256,14 @@ final class FastAPFSScanner {
         maxEntries: Int,
         maxDepth: Int,
         collectTopLevelChildren: Bool,
+        mode: FastScanMode,
         token: ScanCancellationToken?,
         rawBuffer: UnsafeMutableRawPointer,
         useExtendedAttrs: inout Bool,
         scannedCount: inout Int,
-        visitedDirs: inout Set<FileIdentity>,
-        seenHardlinks: inout Set<FileIdentity>,
-        seenFullClones: inout Set<CloneIdentity>,
+        visitedDirs: inout Set<UInt64>,
+        seenHardlinks: inout Set<UInt64>,
+        seenFullClones: inout Set<UInt64>,
         stack: inout [PendingDir],
         result: inout FastScanResult
     ) {
@@ -259,7 +284,7 @@ final class FastAPFSScanner {
         }
         defer { close(fd) }
 
-        var attrList = makeAttrList(extended: useExtendedAttrs)
+        var attrList = makeAttrList(extended: useExtendedAttrs, mode: mode)
         var bulkOptions: UInt64 = useExtendedAttrs ? UInt64(FSOPT_ATTR_CMN_EXTENDED) : 0
 
         while true {
@@ -278,7 +303,7 @@ final class FastAPFSScanner {
                 // 非 APFS 卷（如 HFS+/exFAT）不支持 FSOPT_ATTR_CMN_EXTENDED 时自动降级重试
                 if useExtendedAttrs && (err == EINVAL || err == ENOTSUP) {
                     useExtendedAttrs = false
-                    attrList = makeAttrList(extended: false)
+                    attrList = makeAttrList(extended: false, mode: mode)
                     bulkOptions = 0
                     _ = lseek(fd, 0, SEEK_SET)
                     continue
@@ -323,8 +348,8 @@ final class FastAPFSScanner {
                     cursor = cursor.advanced(by: MemoryLayout<UInt32>.size)
                 }
 
-                // 2. ATTR_CMN_NAME (0x00000001)
-                var entryName = ""
+                // 2. ATTR_CMN_NAME (0x00000001)：延迟 UTF-8 解码，先在原始字节上判别 . / .. / .icloud / .DS_Store
+                var nameBytes = UnsafeRawBufferPointer(start: nil, count: 0)
                 if (returned.commonattr & attrgroup_t(ATTR_CMN_NAME)) != 0 {
                     let nameRefPtr = cursor
                     let nameRef = cursor.loadUnaligned(as: attrreference_t.self)
@@ -335,8 +360,8 @@ final class FastAPFSScanner {
                         let nameStart = nameRefPtr.advanced(by: dataOffset)
                         if nameStart >= entryPtr && nameStart.advanced(by: dataLen) <= entryEnd {
                             let buf = UnsafeRawBufferPointer(start: nameStart, count: dataLen)
-                            let trimmed = buf.prefix(while: { $0 != 0 })
-                            entryName = String(decoding: trimmed, as: UTF8.self)
+                            let trimmedLen = buf.firstIndex(of: 0) ?? buf.count
+                            nameBytes = UnsafeRawBufferPointer(start: nameStart, count: trimmedLen)
                         }
                     }
                 }
@@ -344,13 +369,15 @@ final class FastAPFSScanner {
                 if entryError != 0 {
                     if entryError == UInt32(EACCES) || entryError == UInt32(EPERM) {
                         result.permissionDeniedCount += 1
-                        if result.permissionDeniedPaths.count < 20 && !entryName.isEmpty {
-                            result.permissionDeniedPaths.append((dir.path as NSString).appendingPathComponent(entryName))
+                        if result.permissionDeniedPaths.count < 20 && !nameBytes.isEmpty {
+                            let entryName = String(decoding: nameBytes, as: UTF8.self)
+                            let p = dir.path == "/" ? "/\(entryName)" : "\(dir.path)/\(entryName)"
+                            result.permissionDeniedPaths.append(p)
                         }
                     }
                     continue
                 }
-                guard !entryName.isEmpty, entryName != ".", entryName != ".." else { continue }
+                guard !nameBytes.isEmpty, !isDotOrDotDot(nameBytes) else { continue }
 
                 // 3. ATTR_CMN_DEVID (0x00000002)
                 var entryDevId: dev_t = rootDevId
@@ -434,18 +461,26 @@ final class FastAPFSScanner {
                 // 跨卷隔离（等同 du -x，严禁穿透至外部 SMB/NAS/挂载映像）
                 guard entryDevId == rootDevId else { continue }
 
-                let fullPath = (dir.path as NSString).appendingPathComponent(entryName)
+                @inline(__always)
+                func decodeName() -> String {
+                    String(decoding: nameBytes, as: UTF8.self)
+                }
+                @inline(__always)
+                func joinPath(_ name: String) -> String {
+                    dir.path == "/" ? "/\(name)" : "\(dir.path)/\(name)"
+                }
 
                 // 无数据云文件：本地占用准确计 0B，标记危险但不下钻也不触发物化下载
-                let isDataless = (stFlags & Self.kDatalessFlag) != 0 || entryName.hasSuffix(".icloud")
+                let isDataless = (stFlags & Self.kDatalessFlag) != 0 || hasIcloudSuffix(nameBytes)
                 if isDataless {
                     result.datalessFileCount += 1
                     result.containsSocketOrDataless = true
                     if let topIdx = dir.topChildIndex {
                         result.topLevelChildren[topIdx].datalessFileCount += 1
-                    } else if dir.depth == 0 && collectTopLevelChildren && entryName != ".DS_Store" {
+                    } else if dir.depth == 0 && collectTopLevelChildren && !isDSStore(nameBytes) {
+                        let entryName = decodeName()
                         result.topLevelChildren.append(TopLevelChildMetric(
-                            name: entryName, path: fullPath, isDir: objType == fsobj_type_t(VDIR.rawValue),
+                            name: entryName, path: joinPath(entryName), isDir: objType == fsobj_type_t(VDIR.rawValue),
                             allocatedSize: 0, privateSize: 0, topModifiedAt: modTime,
                             latestLeafModifiedAt: modTime, isDangerousObject: true,
                             datalessFileCount: 1, permissionDeniedCount: 0
@@ -462,9 +497,10 @@ final class FastAPFSScanner {
                     || (stFlags & Self.kForbiddenStatFlags) != 0
                 if isDangerous {
                     result.containsSocketOrDataless = true
-                    if dir.depth == 0 && collectTopLevelChildren && entryName != ".DS_Store" {
+                    if dir.depth == 0 && collectTopLevelChildren && !isDSStore(nameBytes) {
+                        let entryName = decodeName()
                         result.topLevelChildren.append(TopLevelChildMetric(
-                            name: entryName, path: fullPath, isDir: objType == fsobj_type_t(VDIR.rawValue),
+                            name: entryName, path: joinPath(entryName), isDir: objType == fsobj_type_t(VDIR.rawValue),
                             allocatedSize: 0, privateSize: 0, topModifiedAt: modTime,
                             latestLeafModifiedAt: modTime, isDangerousObject: true,
                             datalessFileCount: 0, permissionDeniedCount: 0
@@ -474,8 +510,10 @@ final class FastAPFSScanner {
                 }
 
                 if objType == fsobj_type_t(VDIR.rawValue) {
+                    let entryName = decodeName()
+                    let fullPath = joinPath(entryName)
                     var childIndex = dir.topChildIndex
-                    if dir.depth == 0 && collectTopLevelChildren && entryName != ".DS_Store" {
+                    if dir.depth == 0 && collectTopLevelChildren && !isDSStore(nameBytes) {
                         childIndex = result.topLevelChildren.count
                         result.topLevelChildren.append(TopLevelChildMetric(
                             name: entryName, path: fullPath, isDir: true,
@@ -488,8 +526,8 @@ final class FastAPFSScanner {
                         result.hitScanLimit = true
                         continue
                     }
-                    // 防绑定挂载或异常目录结构死循环
-                    if visitedDirs.insert(FileIdentity(devId: entryDevId, fileId: fileId)).inserted {
+                    // 防绑定挂载或异常目录结构死循环（已限定 entryDevId == rootDevId）
+                    if visitedDirs.insert(fileId).inserted {
                         stack.append(PendingDir(path: fullPath, depth: dir.depth + 1, topChildIndex: childIndex))
                     }
                     continue
@@ -503,21 +541,19 @@ final class FastAPFSScanner {
                         }
                     }
 
-                    // 1) 硬链接去重：同一 (devId, fileId) 仅计量一次物理占用
+                    // 1) 硬链接去重：同一 fileId 仅计量一次物理占用
                     var effectiveAlloc = max(0, allocSize)
                     if linkCount > 1 {
-                        let fid = FileIdentity(devId: entryDevId, fileId: fileId)
-                        if !seenHardlinks.insert(fid).inserted {
+                        if !seenHardlinks.insert(fileId).inserted {
                             effectiveAlloc = 0
                         }
                     }
 
-                    // 2) APFS Clone 去重：完全共享克隆按 (devId, cloneId) 去重，并计算独占可释放 privateSize
+                    // 2) APFS Clone 去重：完全共享克隆按 cloneId 去重，并计算独占可释放 privateSize
                     let mayShare = (extFlags & UInt64(EF_MAY_SHARE_BLOCKS)) != 0
                     let sharesAll = (extFlags & UInt64(EF_SHARES_ALL_BLOCKS)) != 0
                     if effectiveAlloc > 0 && sharesAll && cloneId != 0 {
-                        let cid = CloneIdentity(devId: entryDevId, cloneId: cloneId)
-                        if !seenFullClones.insert(cid).inserted {
+                        if !seenFullClones.insert(cloneId).inserted {
                             effectiveAlloc = 0
                         }
                     }
@@ -534,7 +570,7 @@ final class FastAPFSScanner {
                     result.totalPrivateSize += effectivePrivate
                     result.sharedCloneBytes += max(0, effectiveAlloc - effectivePrivate)
 
-                    // 同步汇总到一级子项缓存
+                    // 同步汇总到一级子项缓存（非 depth 0 的普通叶文件零 String 分配）
                     if let topIdx = dir.topChildIndex {
                         result.topLevelChildren[topIdx].allocatedSize += effectiveAlloc
                         result.topLevelChildren[topIdx].privateSize += effectivePrivate
@@ -544,9 +580,10 @@ final class FastAPFSScanner {
                                 result.topLevelChildren[topIdx].latestLeafModifiedAt = m
                             }
                         }
-                    } else if dir.depth == 0 && collectTopLevelChildren && entryName != ".DS_Store" {
+                    } else if dir.depth == 0 && collectTopLevelChildren && !isDSStore(nameBytes) {
+                        let entryName = decodeName()
                         result.topLevelChildren.append(TopLevelChildMetric(
-                            name: entryName, path: fullPath, isDir: false,
+                            name: entryName, path: joinPath(entryName), isDir: false,
                             allocatedSize: effectiveAlloc, privateSize: effectivePrivate,
                             topModifiedAt: modTime, latestLeafModifiedAt: modTime,
                             isDangerousObject: false, datalessFileCount: 0, permissionDeniedCount: 0
@@ -557,23 +594,31 @@ final class FastAPFSScanner {
         }
     }
 
-    private func makeAttrList(extended: Bool) -> attrlist {
+    private func makeAttrList(extended: Bool, mode: FastScanMode = .cleanAudit) -> attrlist {
         var list = attrlist()
         list.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
-        list.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+        var common = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
             | attrgroup_t(ATTR_CMN_ERROR)
             | attrgroup_t(ATTR_CMN_NAME)
             | attrgroup_t(ATTR_CMN_DEVID)
             | attrgroup_t(ATTR_CMN_OBJTYPE)
-            | attrgroup_t(ATTR_CMN_MODTIME)
-            | attrgroup_t(ATTR_CMN_FNDRINFO)
             | attrgroup_t(ATTR_CMN_FLAGS)
             | attrgroup_t(ATTR_CMN_FILEID)
+        if mode == .cleanAudit {
+            common |= attrgroup_t(ATTR_CMN_MODTIME) | attrgroup_t(ATTR_CMN_FNDRINFO)
+        }
+        list.commonattr = common
         list.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT)
             | attrgroup_t(ATTR_FILE_ALLOCSIZE)
-        list.forkattr = extended
-            ? (attrgroup_t(ATTR_CMNEXT_PRIVATESIZE) | attrgroup_t(ATTR_CMNEXT_CLONEID) | attrgroup_t(ATTR_CMNEXT_EXT_FLAGS))
-            : 0
+        if extended {
+            var fork = attrgroup_t(ATTR_CMNEXT_CLONEID) | attrgroup_t(ATTR_CMNEXT_EXT_FLAGS)
+            if mode == .cleanAudit {
+                fork |= attrgroup_t(ATTR_CMNEXT_PRIVATESIZE)
+            }
+            list.forkattr = fork
+        } else {
+            list.forkattr = 0
+        }
         return list
     }
 
@@ -618,7 +663,7 @@ extension FastAPFSScanner {
         if token?.isCancelled == true { return 0 }
         let stdPath = URL(fileURLWithPath: rawPath).standardizedFileURL.path
 
-        if useCache, let cached = CleanScanCache.shared.lookup(path: stdPath) {
+        if useCache, let cached = CleanScanCache.shared.lookup(path: stdPath, requiredMode: .sizeOnly) {
             return cached.totalAllocatedSize
         }
 
@@ -628,10 +673,11 @@ extension FastAPFSScanner {
             token: token,
             maxEntries: maxEntries,
             maxDepth: maxDepth,
-            collectTopLevelChildren: false
+            collectTopLevelChildren: false,
+            mode: .sizeOnly
         )
         if useCache && !res.wasCancelled && !res.hitScanLimit {
-            CleanScanCache.shared.store(path: stdPath, result: res)
+            CleanScanCache.shared.store(path: stdPath, result: res, mode: .sizeOnly)
         }
         return res.totalAllocatedSize
     }

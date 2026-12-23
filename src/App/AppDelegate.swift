@@ -1,20 +1,40 @@
 import Cocoa
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler {
 
     private var window: NSWindow!
-    private var webView: WKWebView!
+    private var webViewHost: ManagedWebViewHost!
+    private var webView: WKWebView { webViewHost.webView }
+    private var backgroundTrimWork: DispatchWorkItem?
+    private lazy var logCoalescer = StreamLineCoalescer(flushInterval: 0.10) { [weak self] id, lines in
+        self?.stream(id, ["line": lines.joined(separator: "\n"), "lines": lines])
+    }
 
     private let scanner = Scanner()
     private let runner = ActionRunner.shared
 
-    private var snapshot: ScanSnapshot?
-    private var clusters: [ClusterInfo] = []
-    private var pipEnvironmentsCache: [PipEnvironment] = []
-    private var desktopAppsCache: [DesktopAppInfo] = []
+    private var snapshot: ScanSnapshot? {
+        get { AppSessionStore.shared.withLock { $0.brewSnapshot } }
+        set { AppSessionStore.shared.withLock { $0.brewSnapshot = newValue } }
+    }
+    private var clusters: [ClusterInfo] {
+        get { AppSessionStore.shared.withLock { $0.clusters } }
+        set { AppSessionStore.shared.withLock { $0.clusters = newValue } }
+    }
+    private var pipEnvironmentsCache: [PipEnvironment] {
+        get { AppSessionStore.shared.withLock { $0.pipEnvironments } }
+        set { AppSessionStore.shared.withLock { $0.pipEnvironments = newValue } }
+    }
+    private var desktopAppsCache: [DesktopAppInfo] {
+        get { AppSessionStore.shared.withLock { $0.desktopApps } }
+        set { AppSessionStore.shared.withLock { $0.desktopApps = newValue } }
+    }
 
-    private var cachedBrewVersion: String?
+    private var cachedBrewVersion: String? {
+        get { AppSessionStore.shared.withLock { $0.cachedBrewVersion } }
+        set { AppSessionStore.shared.withLock { $0.cachedBrewVersion = newValue } }
+    }
     private let scanTokenLock = NSLock()
     private var brewSizeGeneration: UInt64 = 0
     private var activeBrewSizeToken: ScanCancellationToken?
@@ -30,10 +50,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         FastAPFSScanner.configureProcessDatalessProtection()
+        AppLogger.shared.info("Lifecycle", "Brew Manager 启动 v\(appVersion)")
         CleanScanCache.shared.startWatching()
+        AppMemoryGovernance.shared.onPressureChanged = { level in
+            AppLogger.shared.info("Memory", "系统内存压力变更: \(level)")
+            if level >= .warning {
+                CleanScanCache.shared.evictMemory(aggressive: level == .critical)
+            }
+        }
+        AppMemoryGovernance.shared.startMonitoring()
         buildMenu()
         buildWindow()
+        bindWindowMemoryLifecycle()
         loadUI()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        CleanScanCache.shared.flushToDiskAndStop()
+        ProcessRunner.shared.cancelAllStreams()
+    }
+
+    private func bindWindowMemoryLifecycle() {
+        let nc = NotificationCenter.default
+        let scheduleTrim = { [weak self] in
+            guard let self else { return }
+            self.backgroundTrimWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let isHiddenOrMini = self.window.isMiniaturized || !NSApp.isActive
+                if isHiddenOrMini && !ActionRunner.shared.isBusy {
+                    CleanScanCache.shared.evictMemory(aggressive: false)
+                    AppMemoryGovernance.shared.triggerManualTrim(level: .warning)
+                }
+            }
+            self.backgroundTrimWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+        }
+        let cancelTrim = { [weak self] in
+            self?.backgroundTrimWork?.cancel()
+            self?.backgroundTrimWork = nil
+        }
+        nc.addObserver(forName: NSWindow.didMiniaturizeNotification, object: window, queue: .main) { _ in scheduleTrim() }
+        nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in scheduleTrim() }
+        nc.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: window, queue: .main) { _ in cancelTrim() }
+        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in cancelTrim() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -82,23 +142,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.center()
         window.setFrameAutosaveName("BrewManagerMainWindow")
 
-        let config = WKWebViewConfiguration()
-        let controller = WKUserContentController()
-        controller.add(self, name: "brew")
-        controller.addUserScript(WKUserScript(
-            source: Self.bridgeScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        ))
-        config.userContentController = controller
-
-        webView = WKWebView(frame: .zero, configuration: config)
-        webView.setValue(false, forKey: "drawsBackground")
-        if #available(macOS 13.3, *) {
-            webView.isInspectable = true
+        webViewHost = ManagedWebViewHost(handlerName: "brew", delegate: self, bridgeScript: Self.bridgeScript)
+        webViewHost.onDidFinishNavigation = { [weak self] wv in
+            self?.handleWebViewDidFinishNavigation(wv)
         }
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        webView.navigationDelegate = self
 
         let container = NSView()
         container.addSubview(webView)
@@ -135,7 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         NSApp.terminate(nil)
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    private func handleWebViewDidFinishNavigation(_ webView: WKWebView) {
         guard let path = screenshotPath else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
             if self.screenshotScript != nil {
@@ -317,6 +364,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             resolve(id, ["ok": DockerCore.shared.startDockerDesktop()])
         case "dockerAction":
             performDockerAction(id: id, args: args)
+        case "memorySnapshot":
+            performMemorySnapshot(id: id, args: args)
+        case "memoryTerminate":
+            performMemoryTerminate(id: id, args: args)
+        case "memoryBatchClean":
+            performMemoryBatchClean(id: id, args: args)
+        case "setActiveTab":
+            let tab = args["tab"] as? String ?? "list"
+            AppSessionStore.shared.withLock { $0.activeTab = tab }
+            resolve(id, ["ok": true])
+        case "logError":
+            let msg = args["message"] as? String ?? ""
+            if !msg.isEmpty { AppLogger.shared.error("WebUI", msg) }
+            resolve(id, ["ok": true])
         case "previewCleanup":
             previewCleanup(id: id)
         case "cleanup":
@@ -538,7 +599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             kind: kind,
             snapshot: snap,
             onLine: { [weak self] line in
-                self?.stream(id, ["line": line])
+                self?.streamLine(id, line)
             },
             completion: { [weak self] code in
                 guard let self else { return }
@@ -582,7 +643,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             kind: kind,
             snapshot: snap,
             onLine: { [weak self] line in
-                self?.stream(id, ["line": line])
+                self?.streamLine(id, line)
             },
             completion: { [weak self] code in
                 guard let self else { return }
@@ -619,7 +680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         NpmCore.shared.deleteNpxEntry(hash: hash, onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
+            self?.streamLine(id, line)
         }, completion: { [weak self] code in
             guard let self else { return }
             CleanScanCache.shared.invalidatePaths([
@@ -633,7 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func performNpmCleanCacache(id: String) {
         NpmCore.shared.cleanCacache(onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
+            self?.streamLine(id, line)
         }, completion: { [weak self] code in
             guard let self else { return }
             CleanScanCache.shared.invalidatePaths([
@@ -651,7 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         NpmCore.shared.deleteGitnexusData(entry: toolData, onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
+            self?.streamLine(id, line)
         }, completion: { [weak self] code in
             guard let self else { return }
             CleanScanCache.shared.invalidatePaths([
@@ -721,7 +782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         PipCore.shared.uninstall(environment: env, name: name, onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
+            self?.streamLine(id, line)
         }, completion: { [weak self] code in
             guard let self else { return }
             self.done(id, code)
@@ -737,7 +798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         PipCore.shared.upgrade(environment: env, name: name, onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
+            self?.streamLine(id, line)
         }, completion: { [weak self] code in
             guard let self else { return }
             self.done(id, code)
@@ -882,7 +943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             selectedPermissionIds: selectedPerms
         )
         DesktopAppCore.shared.uninstall(app: app, options: opts, onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
+            self?.streamLine(id, line)
         }, completion: { [weak self] code in
             guard let self else { return }
             CleanScanCache.shared.invalidatePaths([
@@ -914,7 +975,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         DesktopAppCore.shared.upgrade(app: app, onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
+            self?.streamLine(id, line)
         }, completion: { [weak self] code in
             guard let self else { return }
             CleanScanCache.shared.invalidatePaths([
@@ -1003,7 +1064,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             storageMode: storageMode,
             runningPolicy: runningPolicy,
             onLine: { [weak self] line in
-                self?.stream(id, ["line": line])
+                self?.streamLine(id, line)
             },
             completion: { [weak self] code, batchId in
                 guard let self else { return }
@@ -1067,7 +1128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 filterEntryIds: filterEntryIds,
                 conflictPolicy: policy,
                 onLine: { [weak self] line in
-                    self?.stream(id, ["line": line])
+                    self?.streamLine(id, line)
                 }
             )
             CleanScanCache.shared.invalidatePaths([
@@ -1090,18 +1151,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             case "expired":
                 let days = (args["olderThanDays"] as? Double) ?? 7.0
                 reclaimed = CleanQuarantineManager.shared.purgeExpiredBatches(olderThanDays: days) { line in
-                    self.stream(id, ["line": line])
+                    self.streamLine(id, line)
                 }
             case "all":
                 let allIds = CleanQuarantineManager.shared.listBatches()
                     .filter { $0.storageMode == .quarantine && $0.status != "purged" }
                     .map { $0.batchId }
                 reclaimed = CleanQuarantineManager.shared.purgeBatches(batchIds: allIds) { line in
-                    self.stream(id, ["line": line])
+                    self.streamLine(id, line)
                 }
             default:
                 reclaimed = CleanQuarantineManager.shared.purgeBatches(batchIds: batchIds) { line in
-                    self.stream(id, ["line": line])
+                    self.streamLine(id, line)
                 }
             }
             self.done(id, 0)
@@ -1121,7 +1182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 appId: appId,
                 targetAppSupportDir: targetDir,
                 onLine: { [weak self] line in
-                    self?.stream(id, ["line": line])
+                    self?.streamLine(id, line)
                 }
             )
             self.done(id, result.permissionIssues.isEmpty ? 0 : 1)
@@ -1195,7 +1256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             timeRange: timeRange,
             cleanMode: cleanMode,
             onLine: { [weak self] line in
-                self?.stream(id, ["line": line])
+                self?.streamLine(id, line)
             },
             completion: { [weak self] code, freed in
                 guard let self else { return }
@@ -1203,6 +1264,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 self.resolve(id, ["code": code, "freedBytes": freed])
             }
         )
+    }
+
+    // MARK: - 内存管理
+
+    private func performMemorySnapshot(id: String, args: [String: Any]) {
+        let mode = args["mode"] as? String ?? "all"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.stream(id, MemoryCore.shared.systemSkeleton())
+            let snap = MemoryCore.shared.captureSnapshot(mode: mode, topLimit: 120)
+            self.resolveEncodable(id, snap)
+        }
+    }
+
+    private func decodeIdentityToken(_ dict: [String: Any]?) -> ProcessIdentityToken? {
+        guard let dict,
+              let pid = (dict["pid"] as? NSNumber)?.int32Value else { return nil }
+        return ProcessIdentityToken(
+            pid: pid,
+            startTimeSec: (dict["startTimeSec"] as? NSNumber)?.int64Value ?? 0,
+            startTimeUsec: (dict["startTimeUsec"] as? NSNumber)?.int32Value ?? 0,
+            uid: (dict["uid"] as? NSNumber)?.uint32Value ?? 0,
+            executablePath: dict["executablePath"] as? String ?? ""
+        )
+    }
+
+    private func performMemoryTerminate(id: String, args: [String: Any]) {
+        guard let pidNum = args["pid"] as? NSNumber else {
+            reject(id, "缺少 pid 参数")
+            return
+        }
+        let mode = args["mode"] as? String ?? "graceful"
+        let identity = decodeIdentityToken(args["identity"] as? [String: Any])
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let res = MemoryCore.shared.terminateTarget(pid: pidNum.int32Value, mode: mode, expectedIdentity: identity)
+            self.resolveEncodable(id, res)
+        }
+    }
+
+    private func performMemoryBatchClean(id: String, args: [String: Any]) {
+        let rawTargets = args["targets"] as? [[String: Any]] ?? []
+        let legacyPids = (args["pids"] as? [NSNumber] ?? []).map { $0.int32Value }
+        var targets: [(pid: Int32, identity: ProcessIdentityToken?)] = rawTargets.compactMap { item in
+            guard let pid = (item["pid"] as? NSNumber)?.int32Value else { return nil }
+            return (pid, decodeIdentityToken(item["identity"] as? [String: Any]))
+        }
+        if targets.isEmpty && !legacyPids.isEmpty {
+            targets = legacyPids.map { ($0, nil) }
+        }
+        let mode = args["mode"] as? String ?? "graceful"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let res = MemoryCore.shared.batchGracefulQuit(targets: targets, mode: mode)
+            self.resolveEncodable(id, res)
+        }
     }
 
     // MARK: - Docker
@@ -1245,7 +1362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
 
         DockerCore.shared.runDockerAction(args: cmdArgs, onLine: { [weak self] line in
-            self?.stream(id, ["line": line])
+            self?.streamLine(id, line)
         }, completion: { [weak self] code in
             guard let self else { return }
             self.done(id, code)
@@ -1269,7 +1386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func performCleanup(id: String) {
         runner.runCleanup(
-            onLine: { [weak self] line in self?.stream(id, ["line": line]) },
+            onLine: { [weak self] line in self?.streamLine(id, line) },
             completion: { [weak self] code in
                 guard let self else { return }
                 CleanScanCache.shared.invalidatePaths([
@@ -1286,7 +1403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func performAutoremove(id: String) {
         runner.runAutoremove(
             snapshot: snapshot,
-            onLine: { [weak self] line in self?.stream(id, ["line": line]) },
+            onLine: { [weak self] line in self?.streamLine(id, line) },
             completion: { [weak self] code in
                 guard let self else { return }
                 CleanScanCache.shared.invalidatePaths([
@@ -1326,6 +1443,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     // MARK: - 回调
 
+    private func resolveEncodable<T: Encodable>(_ id: String, _ value: T) {
+        let json = BridgeJSONCodec.encodeToJSONString(value) ?? "null"
+        let idLiteral = Self.jsonString(id)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript("window.__brew.resolve(\(idLiteral), \(json))")
+        }
+    }
+
     private func resolve(_ id: String, _ payload: Any) {
         let json = Self.jsonString(payload)
         let idLiteral = Self.jsonString(id)
@@ -1335,11 +1460,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func reject(_ id: String, _ message: String) {
+        AppLogger.shared.warn("Bridge", "reject(\(id)): \(message)")
         let idLiteral = Self.jsonString(id)
         let messageLiteral = Self.jsonString(message)
         DispatchQueue.main.async { [weak self] in
             self?.webView.evaluateJavaScript("window.__brew.reject(\(idLiteral), \(messageLiteral))")
         }
+    }
+
+    private func streamLine(_ id: String, _ line: String) {
+        logCoalescer.append(id: id, line: line)
     }
 
     private func stream(_ id: String, _ payload: [String: Any]) {
@@ -1351,6 +1481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func done(_ id: String, _ code: Int32) {
+        logCoalescer.flush(id: id)
         let idLiteral = Self.jsonString(id)
         DispatchQueue.main.async { [weak self] in
             self?.webView.evaluateJavaScript("window.__brew.done(\(idLiteral), \(code))")

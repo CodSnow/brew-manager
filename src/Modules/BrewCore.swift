@@ -23,6 +23,7 @@ final class BrewCore {
 
     let brewPath: String
 
+    private let prefixLock = NSLock()
     private var cachedPrefix: String?
 
     private init() {
@@ -43,13 +44,20 @@ final class BrewCore {
         URL(fileURLWithPath: brewPath).deletingLastPathComponent().deletingLastPathComponent().path
     }
 
-    /// HOMEBREW_PREFIX，首次调用时解析并缓存
+    /// HOMEBREW_PREFIX，首次调用时解析并缓存（线程安全）
     var prefix: String {
-        if let cachedPrefix { return cachedPrefix }
+        prefixLock.lock()
+        if let cachedPrefix {
+            prefixLock.unlock()
+            return cachedPrefix
+        }
+        prefixLock.unlock()
         let resolved = (try? run(["--prefix"], timeout: 20))?
             .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = (resolved?.isEmpty == false) ? resolved! : "/opt/homebrew"
+        prefixLock.lock()
         cachedPrefix = value
+        prefixLock.unlock()
         return value
     }
 
@@ -91,6 +99,11 @@ final class BrewCore {
     func run(_ args: [String], timeout: TimeInterval = 120) throws -> CommandOutput {
         guard isInstalled else { throw BrewError.notInstalled }
         return try ProcessRunner.shared.run(brewPath, args, environment: baseEnvironment(), timeout: timeout)
+    }
+
+    func runData(_ args: [String], timeout: TimeInterval = 120) throws -> ProcessRawOutput {
+        guard isInstalled else { throw BrewError.notInstalled }
+        return try ProcessRunner.shared.runData(brewPath, args, environment: baseEnvironment(), timeout: timeout)
     }
 
     /// 供其他模块调用的基础环境（委托 ProcessRunner.shared）

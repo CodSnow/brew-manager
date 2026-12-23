@@ -360,47 +360,30 @@ final class Scanner {
         return (base as NSString).appendingPathComponent(rel)
     }
 
-    /// 渲染应用图标为指定像素边长的 PNG base64 data URL（默认 128px 保证 44px Retina 清晰，列表 24px 可用 48px）
-    static func iconDataURL(forAppPath path: String, size: Int = 128) -> String? {
-        return iconDataURLs(forAppPaths: [path], size: size)[path]
+    /// 生成按需图标协议 URL（brew-icon://app?path=<encoded>&px=<px>），彻底取代高内存 Base64 PNG 跨桥传输
+    static func iconDataURL(forAppPath path: String, size: Int = 64) -> String? {
+        guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
+        let px = min(128, max(32, size))
+        var comps = URLComponents()
+        comps.scheme = "brew-icon"
+        comps.host = "app"
+        comps.queryItems = [
+            URLQueryItem(name: "path", value: path),
+            URLQueryItem(name: "px", value: String(px))
+        ]
+        return comps.url?.absoluteString
     }
 
-    /// 批量渲染应用图标（单次主线程切换，避免逐个 DispatchQueue.main.sync 阻塞）
-    static func iconDataURLs(forAppPaths paths: [String], size: Int = 128) -> [String: String] {
-        let existing = Array(Set(paths)).filter { FileManager.default.fileExists(atPath: $0) }
-        guard !existing.isEmpty else { return [:] }
-        let px = max(16, size)
-        let renderBatch: () -> [String: String] = {
-            var out: [String: String] = [:]
-            for path in existing {
-                let sourceIcon = NSWorkspace.shared.icon(forFile: path)
-                guard let rep = NSBitmapImageRep(
-                    bitmapDataPlanes: nil,
-                    pixelsWide: px,
-                    pixelsHigh: px,
-                    bitsPerSample: 8,
-                    samplesPerPixel: 4,
-                    hasAlpha: true,
-                    isPlanar: false,
-                    colorSpaceName: .deviceRGB,
-                    bytesPerRow: 0,
-                    bitsPerPixel: 0
-                ) else { continue }
-                rep.size = NSSize(width: px, height: px)
-                NSGraphicsContext.saveGraphicsState()
-                if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
-                    NSGraphicsContext.current = ctx
-                    sourceIcon.draw(in: NSRect(x: 0, y: 0, width: px, height: px))
-                    ctx.flushGraphics()
-                }
-                NSGraphicsContext.restoreGraphicsState()
-                if let png = rep.representation(using: .png, properties: [:]) {
-                    out[path] = "data:image/png;base64," + png.base64EncodedString()
-                }
+    /// 批量生成按需图标协议 URL（零主线程切换、零 PNG 编码开销）
+    static func iconDataURLs(forAppPaths paths: [String], size: Int = 64) -> [String: String] {
+        var out: [String: String] = [:]
+        out.reserveCapacity(paths.count)
+        for path in Set(paths) {
+            if let urlStr = iconDataURL(forAppPath: path, size: size) {
+                out[path] = urlStr
             }
-            return out
         }
-        return Thread.isMainThread ? renderBatch() : DispatchQueue.main.sync(execute: renderBatch)
+        return out
     }
 
     /// 从收据读取实际安装位置（volume + location）
@@ -659,7 +642,49 @@ extension Scanner {
 
     /// 1) 替换原 Scanner.directorySize(_:)：直接切入 FastAPFSScanner + CleanScanCache
     static func directorySizeFast(_ path: String, token: ScanCancellationToken? = nil, useCache: Bool = true) -> Int64 {
-        FastAPFSScanner.shared.fastDirectorySize(at: path, token: token, useCache: useCache)
+        UnifiedScanCache.shared.directorySize(at: path, token: token, useCache: useCache)
+    }
+
+    struct BrewInfoV2Response: Decodable {
+        struct FormulaDTO: Decodable {
+            struct InstalledDTO: Decodable {
+                let version: String
+                let installedOnRequest: Bool?
+                enum CodingKeys: String, CodingKey {
+                    case version
+                    case installedOnRequest = "installed_on_request"
+                }
+            }
+            struct VersionsDTO: Decodable { let stable: String? }
+            let name: String
+            let desc: String?
+            let homepage: String?
+            let outdated: Bool?
+            let pinned: Bool?
+            let dependencies: [String]?
+            let installed: [InstalledDTO]?
+            let versions: VersionsDTO?
+        }
+        struct CaskDTO: Decodable {
+            let token: String
+            let desc: String?
+            let homepage: String?
+            let version: String?
+            let installed: String?
+            let outdated: Bool?
+        }
+        let formulae: [FormulaDTO]?
+        let casks: [CaskDTO]?
+    }
+
+    /// 零中间 JSONSerialization 字典直解 `brew info --json=v2 --installed`（60 MB -> 15 MB）
+    func fetchBrewInfoV2Direct(timeout: TimeInterval = 60) throws -> BrewInfoV2Response {
+        let raw = try core.runData(["info", "--json=v2", "--installed"], timeout: timeout)
+        guard raw.succeeded else {
+            let errText = String(data: raw.stderr, encoding: .utf8) ?? "brew info 失败"
+            throw BrewError.failed(errText)
+        }
+        return try JSONDecoder().decode(BrewInfoV2Response.self, from: raw.stdout)
     }
 
     /// 2) 阶段 1 本地零 Ruby 冷启动极速首屏扫描（<150ms）：

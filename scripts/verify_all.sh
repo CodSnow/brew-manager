@@ -61,6 +61,7 @@ COMMON_SRCS=(
   src/Modules/Scanner.swift
   src/Modules/Actions.swift
   src/CleanEngine/CleanQuarantineManager.swift
+  src/CleanEngine/PathSafetyFirewall.swift
   src/CleanEngine/CleanSafetyGuard.swift
   src/SearchEngine/FastAPFSScanner.swift
   src/SearchEngine/CleanScanCache.swift

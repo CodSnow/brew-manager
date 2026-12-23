@@ -17,20 +17,14 @@ final class CleanCore {
     private var lastChildrenByParentId: [String: [String: CleanChildItem]] = [:]
     private var lastBundlePathByItemId: [String: String] = [:]
     private var lastBundlePathByAppId: [String: String] = [:]
-    private static let iconCacheLock = NSLock()
-    private static var iconCacheByBundlePath: [String: String] = [:]
 
-    /// 仅读取内存图标缓存，绝不在扫描热路径中同步触发 NSWorkspace / PNG 渲染
+    /// 返回按需图标协议 URL（brew-icon://app?path=...&px=64），不在扫描热路径中触发 PNG 编码
     static func cachedAppIconIfPresent(forBundlePath bundlePath: String?) -> String? {
         guard let bp = bundlePath, !bp.isEmpty else { return nil }
-        iconCacheLock.lock()
-        let hit = iconCacheByBundlePath[bp]
-        iconCacheLock.unlock()
-        guard let hit, !hit.isEmpty else { return nil }
-        return hit
+        return Scanner.iconDataURL(forAppPath: bp, size: 64)
     }
 
-    /// 异步/按需批量解析缺失的应用图标（48px PNG，按 bundlePath 去重并单次主线程切换）
+    /// 批量返回缺失的应用图标协议 URL（零主线程切换、零 Base64 内存缓存）
     func resolveMissingIcons(appIds: [String]) -> [String: String] {
         var bpByAppId: [String: String] = [:]
         stateQueue.sync {
@@ -41,30 +35,11 @@ final class CleanCore {
             }
         }
         guard !bpByAppId.isEmpty else { return [:] }
-
         var result: [String: String] = [:]
-        var missingPaths: [String] = []
-        Self.iconCacheLock.lock()
+        result.reserveCapacity(bpByAppId.count)
         for (aid, bp) in bpByAppId {
-            if let hit = Self.iconCacheByBundlePath[bp] {
-                if !hit.isEmpty { result[aid] = hit }
-            } else {
-                missingPaths.append(bp)
-            }
-        }
-        Self.iconCacheLock.unlock()
-
-        if !missingPaths.isEmpty {
-            let rendered = Scanner.iconDataURLs(forAppPaths: missingPaths, size: 48)
-            Self.iconCacheLock.lock()
-            for bp in Set(missingPaths) {
-                Self.iconCacheByBundlePath[bp] = rendered[bp] ?? ""
-            }
-            Self.iconCacheLock.unlock()
-            for (aid, bp) in bpByAppId where result[aid] == nil {
-                if let url = rendered[bp], !url.isEmpty {
-                    result[aid] = url
-                }
+            if let urlStr = Scanner.iconDataURL(forAppPath: bp, size: 64) {
+                result[aid] = urlStr
             }
         }
         return result
@@ -1463,11 +1438,8 @@ extension CleanCore {
                 item: nil, skeletonItems: skeletons
             ))
 
-            // 4. 阶段 2：5 并发工作池并行调用 FastAPFSScanner + CleanScanCache
-            let pool = OperationQueue()
-            pool.name = "com.brewmanager.clean.scanpool"
-            pool.maxConcurrentOperationCount = 5
-            pool.qualityOfService = .userInitiated
+            // 4. 阶段 2：共享扫描池并行调用 FastAPFSScanner + UnifiedScanCache
+            let scanGroup = DispatchGroup()
 
             let aggLock = NSLock()
             var finishedCount = 0
@@ -1482,7 +1454,7 @@ extension CleanCore {
             var lastEmit = Date().timeIntervalSince1970
 
             for cand in candidates {
-                pool.addOperation {
+                SharedScanPool.shared.enqueue({
                     guard !token.isCancelled else { return }
                     FastAPFSScanner.configureThreadIOPolicy(isBackground: false)
 
@@ -1545,10 +1517,10 @@ extension CleanCore {
                     if let emitPayload {
                         onEvent?(emitPayload)
                     }
-                }
+                }, group: scanGroup)
             }
 
-            pool.waitUntilAllOperationsAreFinished()
+            scanGroup.wait()
             auxGroup.wait()
 
             if token.isCancelled {

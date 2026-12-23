@@ -67,16 +67,38 @@ struct Overview: Codable {
     var sizeReady: Bool
 }
 
-/// 扫描结果快照，供卸载前二次校验
+/// 扫描结果快照，供卸载前二次校验（预建不可变 byName 索引，消除每次访问 O(N) 重建）
 struct ScanSnapshot {
-    var packages: [PackageInfo]
+    var packages: [PackageInfo] {
+        didSet { rebuildIndex() }
+    }
     var scannedAt: Date
+    private(set) var byName: [String: PackageInfo]
 
-    /// 始终基于最新 packages 构建，避免体积统计后索引过期
-    var byName: [String: PackageInfo] {
+    init(packages: [PackageInfo], scannedAt: Date) {
+        self.packages = packages
+        self.scannedAt = scannedAt
         var map: [String: PackageInfo] = [:]
+        map.reserveCapacity(packages.count)
         for pkg in packages { map[pkg.name] = pkg }
-        return map
+        self.byName = map
+    }
+
+    private mutating func rebuildIndex() {
+        var map: [String: PackageInfo] = [:]
+        map.reserveCapacity(packages.count)
+        for pkg in packages { map[pkg.name] = pkg }
+        self.byName = map
+    }
+
+    mutating func applySizes(_ sizeByName: [String: Int64]) {
+        var next = packages
+        for i in next.indices {
+            if let sz = sizeByName[next[i].name] {
+                next[i].size = sz
+            }
+        }
+        self.packages = next
     }
 }
 

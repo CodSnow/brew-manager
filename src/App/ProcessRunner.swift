@@ -1,4 +1,13 @@
 import Foundation
+import Darwin
+
+/// 原始二进制命令执行结果（避免 JSON 大输出先转 String 再转 Data 的双份内存拷贝）
+struct ProcessRawOutput {
+    let status: Int32
+    let stdout: Data
+    let stderr: Data
+    var succeeded: Bool { status == 0 }
+}
 
 /// 外部命令执行结果
 struct CommandOutput {
@@ -65,13 +74,14 @@ final class ProcessRunner {
         stream(executable, args, timeout: timeout, environment: environment, onLine: onLine, completion: completion)
     }
 
-    /// 同步执行任意绝对路径工具（默认注入 UTF-8 本地化环境）
-    func run(
+    /// 同步执行任意绝对路径工具并返回原始 Data（带输出上限防 OOM：stdout 64MB / stderr 8MB）
+    func runData(
         _ executable: String,
         _ args: [String],
         environment: [String: String]? = nil,
-        timeout: TimeInterval = 30
-    ) throws -> CommandOutput {
+        timeout: TimeInterval = 30,
+        maxOutputBytes: Int = 64 * 1024 * 1024
+    ) throws -> ProcessRawOutput {
         guard FileManager.default.isExecutableFile(atPath: executable) else {
             throw ProcessRunnerError.executableNotFound(executable)
         }
@@ -91,34 +101,57 @@ final class ProcessRunner {
 
         try proc.run()
 
+        func readBounded(_ handle: FileHandle, limit: Int) -> Data {
+            var acc = Data()
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                let remain = limit - acc.count
+                if remain > 0 {
+                    acc.append(chunk.prefix(remain))
+                }
+            }
+            try? handle.close()
+            return acc
+        }
+
         var outData = Data()
         var errData = Data()
         let group = DispatchGroup()
 
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outData = readBounded(outPipe.fileHandleForReading, limit: maxOutputBytes)
             group.leave()
         }
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errData = readBounded(errPipe.fileHandleForReading, limit: 8 * 1024 * 1024)
             group.leave()
         }
 
         if group.wait(timeout: .now() + timeout) == .timedOut {
-            proc.terminate()
+            terminateProcessTree(pid: proc.processIdentifier)
             _ = group.wait(timeout: .now() + 3)
-            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
             proc.waitUntilExit()
             throw ProcessRunnerError.timeout("\(executable) " + args.joined(separator: " "))
         }
 
         proc.waitUntilExit()
+        return ProcessRawOutput(status: proc.terminationStatus, stdout: outData, stderr: errData)
+    }
 
-        let out = String(data: outData, encoding: .utf8) ?? ""
-        let err = String(data: errData, encoding: .utf8) ?? ""
-        return CommandOutput(status: proc.terminationStatus, stdout: out, stderr: err)
+    /// 同步执行任意绝对路径工具（默认注入 UTF-8 本地化环境）
+    func run(
+        _ executable: String,
+        _ args: [String],
+        environment: [String: String]? = nil,
+        timeout: TimeInterval = 30
+    ) throws -> CommandOutput {
+        let raw = try runData(executable, args, environment: environment, timeout: timeout)
+        let out = String(data: raw.stdout, encoding: .utf8) ?? ""
+        let err = String(data: raw.stderr, encoding: .utf8) ?? ""
+        return CommandOutput(status: raw.status, stdout: out, stderr: err)
     }
 
     /// 通用流式执行（任意绝对路径工具），按行实时回调输出
@@ -151,12 +184,21 @@ final class ProcessRunner {
 
         var buffer = Data()
         let bufferLock = NSLock()
+        let maxBufferBytes = 8 * 1024 * 1024
+
+        var timeoutWork: DispatchWorkItem?
 
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
-            if chunk.isEmpty { return }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                try? handle.close()
+                return
+            }
             bufferLock.lock()
-            buffer.append(chunk)
+            if buffer.count < maxBufferBytes {
+                buffer.append(chunk.prefix(maxBufferBytes - buffer.count))
+            }
             var lines: [String] = []
             while let newlineIndex = buffer.firstIndex(of: 0x0A) {
                 let lineData = buffer[buffer.startIndex..<newlineIndex]
@@ -172,10 +214,12 @@ final class ProcessRunner {
         }
 
         proc.terminationHandler = { process in
+            timeoutWork?.cancel()
             self.streamLock.lock()
             self.activeStreams.removeValue(forKey: process.processIdentifier)
             self.streamLock.unlock()
             pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
             bufferLock.lock()
             let remainder = buffer
             buffer.removeAll()
@@ -191,6 +235,8 @@ final class ProcessRunner {
         do {
             try proc.run()
         } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
             onLine("启动失败：\(error.localizedDescription)")
             completion(1)
             return
@@ -200,36 +246,70 @@ final class ProcessRunner {
         activeStreams[proc.processIdentifier] = proc
         streamLock.unlock()
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+        let work = DispatchWorkItem { [weak self] in
             if proc.isRunning {
                 onLine("执行超过 \(Int(timeout)) 秒，已终止")
-                proc.terminate()
+                self?.terminateProcessTree(pid: proc.processIdentifier)
             }
         }
+        timeoutWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: work)
     }
 
-    /// 终止所有登记中的流式进程（先杀子进程再杀父进程，3 秒未退升级 SIGKILL）
+    private func listDirectChildPIDs(of pid: Int32) -> [Int32] {
+        let est = proc_listchildpids(pid, nil, 0)
+        let cap = max(Int(est) + 16, 32)
+        var buf = [pid_t](repeating: 0, count: cap)
+        let count = proc_listchildpids(pid, &buf, Int32(cap * MemoryLayout<pid_t>.stride))
+        guard count > 0 else { return [] }
+        return Array(buf.prefix(Int(count))).filter { $0 > 1 }
+    }
+
+    private func collectDescendantPIDs(rootPid: Int32, maxDepth: Int = 4) -> [Int32] {
+        var result: [Int32] = []
+        var visited = Set<Int32>([rootPid])
+        var frontier: [(pid: Int32, depth: Int)] = [(rootPid, 0)]
+        while let cur = frontier.popLast() {
+            guard cur.depth < maxDepth else { continue }
+            for child in listDirectChildPIDs(of: cur.pid) {
+                if visited.insert(child).inserted {
+                    result.append(child)
+                    frontier.append((child, cur.depth + 1))
+                }
+            }
+        }
+        return result
+    }
+
+    func terminateProcessTree(pid: Int32) {
+        guard pid > 1 else { return }
+        let descendants = collectDescendantPIDs(rootPid: pid, maxDepth: 4)
+        for d in descendants.reversed() { kill(d, SIGTERM) }
+        kill(pid, SIGTERM)
+
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline {
+            if kill(pid, 0) != 0 && errno == ESRCH { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+
+        for d in descendants.reversed() { kill(d, SIGKILL) }
+        kill(pid, SIGKILL)
+    }
+
+    func cancelAllStreams() {
+        cancelActiveStreams()
+    }
+
+    /// 终止所有登记中的流式进程（基于 proc_listchildpids 递归杀子进程树，2.5 秒未退升级 SIGKILL）
     func cancelActiveStreams() {
         streamLock.lock()
         let procs = Array(activeStreams.values)
         streamLock.unlock()
         guard !procs.isEmpty else { return }
 
-        for proc in procs {
-            let pid = proc.processIdentifier
-            _ = try? run("/usr/bin/pkill", ["-TERM", "-P", String(pid)], timeout: 10)
-            kill(pid, SIGTERM)
-        }
-
-        let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline && !procs.allSatisfy({ !$0.isRunning }) {
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-
         for proc in procs where proc.isRunning {
-            let pid = proc.processIdentifier
-            _ = try? run("/usr/bin/pkill", ["-KILL", "-P", String(pid)], timeout: 10)
-            kill(pid, SIGKILL)
+            terminateProcessTree(pid: proc.processIdentifier)
         }
     }
 }
